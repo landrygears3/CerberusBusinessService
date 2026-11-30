@@ -28,6 +28,7 @@ namespace CerberusBusinessService.Controllers
 
         #endregion
 
+
         #region COMMIT SERVICIO
 
         [HttpPost("CommitServicio")]
@@ -36,45 +37,64 @@ namespace CerberusBusinessService.Controllers
             CommitServicioRequest request,
             CancellationToken ct)
         {
-            ResponseModel<CommitServicioResponse> response = new ResponseModel<CommitServicioResponse>();
+            var response = new ResponseModel<CommitServicioResponse>();
 
-            string tarea = "SERVICIOS.COMMIT";
+            const string tarea = "SERVICIOS.COMMIT";
 
             var auth = Request.Headers.Authorization.ToString();
-            var token = auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+
+            var token = auth.StartsWith(
+                "Bearer ",
+                StringComparison.OrdinalIgnoreCase)
                 ? auth["Bearer ".Length..].Trim()
                 : auth.Trim();
 
-            var allowed = await _abac.CheckAsync(tarea, token, ct);
+            bool allowed = await _abac.CheckAsync(tarea, token, ct);
 
-            if (allowed)
-            {
-                try
-                {
-                    response = await _serviciosFunctions.CommitServicioAsync(request, ct);
-                }
-                catch (Exception ex)
-                {
-                    response.isSuccess = false;
-                    response.code = 500;
-                    response.message = "Error al registrar o actualizar el servicio";
-                    response.desc = ex.Message;
-                    response.data = null;
-                }
-            }
-            else
+            if (!allowed)
             {
                 response.isSuccess = false;
                 response.code = 401;
-                response.message = "No autorizado";
-                response.desc = null;
+                response.message = "No autorizado.";
                 response.data = null;
+                return response;
             }
 
-            return response;
+            string? usuarioOperacion =
+                User.FindFirst("NumeroUsuario")?.Value
+                ?? User.FindFirst(
+                    System.Security.Claims.ClaimTypes.NameIdentifier)?.Value
+                ?? User.Identity?.Name;
+
+            if (string.IsNullOrWhiteSpace(usuarioOperacion))
+            {
+                response.isSuccess = false;
+                response.code = 401;
+                response.message = "No fue posible identificar al usuario autenticado.";
+                response.data = null;
+                return response;
+            }
+
+            try
+            {
+                return await _serviciosFunctions.CommitServicioAsync(
+                    request,
+                    usuarioOperacion,
+                    ct);
+            }
+            catch (Exception ex)
+            {
+                response.isSuccess = false;
+                response.code = 500;
+                response.message = "Error al registrar o actualizar el servicio.";
+                response.desc = ex.Message;
+                response.data = null;
+                return response;
+            }
         }
 
         #endregion
+
 
         #region OBTENER SERVICIOS
 
