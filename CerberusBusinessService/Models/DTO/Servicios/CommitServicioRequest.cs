@@ -1,5 +1,4 @@
-﻿
-namespace CerberusBusinessService.Models.DTO.Servicios
+﻿namespace CerberusBusinessService.Models.DTO.Servicios
 {
     public class CommitServicioRequest
     {

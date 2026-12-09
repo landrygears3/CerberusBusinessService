@@ -1,5 +1,4 @@
-﻿
-namespace CerberusBusinessService.Models.DTO.Servicios
+﻿namespace CerberusBusinessService.Models.DTO.Servicios
 {
     public class ServicioTurnoResponse
     {
@@ -10,6 +9,7 @@ namespace CerberusBusinessService.Models.DTO.Servicios
         public TimeSpan HoraEntrada { get; set; }
         public TimeSpan HoraSalida { get; set; }
         public bool CruzaDia { get; set; }
+        public bool Es24Horas { get; set; }
         public int DuracionMinutos { get; set; }
         public int DescansoMinutos { get; set; }
         public int CantidadGuardias { get; set; }

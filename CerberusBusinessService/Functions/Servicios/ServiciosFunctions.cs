@@ -113,10 +113,6 @@ WHERE IdActividadServ = @Id;";
 
                     #region PARAMETROS DEL SERVICIO
 
-                    // Campo legado conservado temporalmente.
-                    // La cobertura definitiva se obtiene de
-                    // Servicios_Turnos.CantidadGuardias.
-
                     int cantidadLegada =
                         request.Turnos.Max(x => x.CantidadGuardias);
 
@@ -240,7 +236,6 @@ SET
     NombreServicio = @NombreServicio,
     Descripcion = @Descripcion,
     TipoServicioId = @TipoServicioId,
-    CantidadEmpleadosRequeridos = @CantidadEmpleadosRequeridos,
     IdActividadServ = @IdActividadServ,
     Direccion = @Direccion,
     Latitud = @Latitud,
@@ -280,10 +275,6 @@ WHERE ServicioId = @ServicioId
                             FechaVigencia = fechaVigencia,
                             UsuarioOperacion = usuarioOperacion
                         };
-
-                        // Cerrar exclusivamente las configuraciones
-                        // anteriores que todavía alcanzan la nueva
-                        // fecha de vigencia.
 
                         const string sqlCerrarHorarios = @"
 UPDATE dbo.Servicios_Horarios
@@ -328,10 +319,6 @@ WHERE ServicioId = @ServicioId
                                 parametrosVigencia,
                                 tx,
                                 cancellationToken: ct));
-
-                        // Desactivar configuraciones programadas
-                        // que serán sustituidas por la nueva versión.
-                        // No eliminar registros históricos.
 
                         const string sqlDesactivarHorarios = @"
 UPDATE dbo.Servicios_Horarios
@@ -378,6 +365,7 @@ INSERT INTO dbo.Servicios_Horarios
     HoraInicio,
     HoraFin,
     CruzaDia,
+    Es24Horas,
     FechaInicioVigencia,
     FechaFinVigencia,
     Estatus
@@ -389,6 +377,7 @@ VALUES
     @HoraInicio,
     @HoraFin,
     @CruzaDia,
+    @Es24Horas,
     @FechaInicioVigencia,
     NULL,
     1
@@ -408,6 +397,7 @@ VALUES
                                     horario.HoraInicio,
                                     horario.HoraFin,
                                     horario.CruzaDia,
+                                    horario.Es24Horas,
 
                                     FechaInicioVigencia =
                                         fechaVigencia
@@ -430,6 +420,7 @@ INSERT INTO dbo.Servicios_Turnos
     HoraEntrada,
     HoraSalida,
     CruzaDia,
+    Es24Horas,
     DescansoMinutos,
     CantidadGuardias,
     FechaInicioVigencia,
@@ -445,6 +436,7 @@ VALUES
     @HoraEntrada,
     @HoraSalida,
     @CruzaDia,
+    @Es24Horas,
     @DescansoMinutos,
     @CantidadGuardias,
     @FechaInicioVigencia,
@@ -471,6 +463,7 @@ VALUES
                                     turno.HoraEntrada,
                                     turno.HoraSalida,
                                     turno.CruzaDia,
+                                    turno.Es24Horas,
                                     turno.DescansoMinutos,
                                     turno.CantidadGuardias,
 
@@ -482,6 +475,214 @@ VALUES
                                 },
                                 tx,
                                 cancellationToken: ct));
+                    }
+
+                    #endregion
+
+
+                    #region DETECTAR TRANSICIONES NOCTURNAS
+
+                    if (!esNuevo)
+                    {
+                        const string sqlTransiciones = @"
+;WITH IntervalosProtegidos AS
+(
+    SELECT
+        E.Tipo,
+        E.RegistroId,
+        E.Nombre,
+        E.InicioOriginal,
+        E.FinOriginal,
+        E.InicioEfectivo,
+        E.FinEfectivo,
+        E.CantidadGuardias
+
+    FROM dbo.FN_Servicio_IntervalosEfectivos
+    (
+        @ServicioId,
+        @FechaVigencia
+    ) E
+
+    WHERE E.ProvieneDiaAnterior = 1
+),
+NuevosIntervalos AS
+(
+    SELECT
+        CAST('HORARIO' AS VARCHAR(10))
+            COLLATE DATABASE_DEFAULT AS Tipo,
+
+        CAST(H.ServicioHorarioId AS BIGINT)
+            AS RegistroId,
+
+        CAST(NULL AS NVARCHAR(100))
+            COLLATE DATABASE_DEFAULT AS Nombre,
+
+        H.HoraInicio AS HoraEntrada,
+        H.HoraFin AS HoraSalida,
+        H.CruzaDia
+
+    FROM dbo.Servicios_Horarios H
+
+    WHERE H.ServicioId = @ServicioId
+      AND H.Estatus = 1
+      AND H.FechaInicioVigencia = @FechaVigencia
+      AND H.DiaSemana = @DiaSemana
+
+    UNION ALL
+
+    SELECT
+        CAST('TURNO' AS VARCHAR(10))
+            COLLATE DATABASE_DEFAULT,
+
+        CAST(T.ServicioTurnoId AS BIGINT),
+
+        CAST(T.NombreTurno AS NVARCHAR(100))
+            COLLATE DATABASE_DEFAULT,
+
+        T.HoraEntrada,
+        T.HoraSalida,
+        T.CruzaDia
+
+    FROM dbo.Servicios_Turnos T
+
+    WHERE T.ServicioId = @ServicioId
+      AND T.Estatus = 1
+      AND T.FechaInicioVigencia = @FechaVigencia
+      AND T.DiaSemana = @DiaSemana
+),
+NuevosIntervalosReales AS
+(
+    SELECT
+        N.*,
+
+        DATEADD(
+            DAY,
+            DATEDIFF(
+                DAY,
+                CONVERT(DATE, '19000101', 112),
+                @FechaVigencia
+            ),
+            CAST(N.HoraEntrada AS DATETIME2(7))
+        ) AS InicioOriginal,
+
+        DATEADD(
+            DAY,
+            DATEDIFF(
+                DAY,
+                CONVERT(DATE, '19000101', 112),
+                @FechaVigencia
+            )
+            + CASE
+                WHEN N.CruzaDia = 1 THEN 1
+                ELSE 0
+              END,
+            CAST(N.HoraSalida AS DATETIME2(7))
+        ) AS FinOriginal
+
+    FROM NuevosIntervalos N
+),
+Conflictos AS
+(
+    SELECT
+        N.Tipo,
+
+        P.RegistroId AS RegistroAnteriorId,
+        P.Nombre AS NombreAnterior,
+
+        N.RegistroId AS RegistroNuevoId,
+        N.Nombre AS NombreNuevo,
+
+        P.CantidadGuardias,
+
+        CASE
+            WHEN P.InicioEfectivo > N.InicioOriginal
+                THEN P.InicioEfectivo
+            ELSE N.InicioOriginal
+        END AS InicioConflicto,
+
+        CASE
+            WHEN P.FinEfectivo < N.FinOriginal
+                THEN P.FinEfectivo
+            ELSE N.FinOriginal
+        END AS FinConflicto
+
+    FROM NuevosIntervalosReales N
+
+    INNER JOIN IntervalosProtegidos P
+        ON P.Tipo = N.Tipo
+       AND P.InicioEfectivo < N.FinOriginal
+       AND P.FinEfectivo > N.InicioOriginal
+)
+SELECT
+    CASE
+        WHEN Tipo = 'TURNO'
+        THEN CONCAT(
+            N'Transición nocturna: el turno anterior ',
+            N'''',
+            NombreAnterior,
+            N''' (ID ',
+            RegistroAnteriorId,
+            N') conserva prioridad sobre el turno nuevo ',
+            N'''',
+            NombreNuevo,
+            N''' (ID ',
+            RegistroNuevoId,
+            N') desde ',
+            CONVERT(VARCHAR(19), InicioConflicto, 120),
+            N' hasta ',
+            CONVERT(VARCHAR(19), FinConflicto, 120),
+            N'. Se conservan ',
+            CantidadGuardias,
+            N' guardias requeridos durante este intervalo.'
+        )
+
+        ELSE CONCAT(
+            N'Transición nocturna: el horario anterior ID ',
+            RegistroAnteriorId,
+            N' conserva prioridad sobre el horario nuevo ID ',
+            RegistroNuevoId,
+            N' desde ',
+            CONVERT(VARCHAR(19), InicioConflicto, 120),
+            N' hasta ',
+            CONVERT(VARCHAR(19), FinConflicto, 120),
+            N'.'
+        )
+    END AS Advertencia
+
+FROM Conflictos
+
+WHERE FinConflicto > InicioConflicto
+
+ORDER BY
+    CASE WHEN Tipo = 'HORARIO' THEN 0 ELSE 1 END,
+    InicioConflicto,
+    RegistroAnteriorId,
+    RegistroNuevoId;";
+
+                        // Convertir DayOfWeek al esquema:
+                        // lunes = 1, domingo = 7.
+
+                        int diaSemana =
+                            ((int)fechaVigencia.DayOfWeek + 6) % 7 + 1;
+
+                        var advertenciasTransicion =
+                            await conn.QueryAsync<string>(
+                                new CommandDefinition(
+                                    sqlTransiciones,
+                                    new
+                                    {
+                                        ServicioId = servicioId,
+                                        FechaVigencia = fechaVigencia,
+                                        DiaSemana = diaSemana
+                                    },
+                                    tx,
+                                    cancellationToken: ct));
+
+                        foreach (string advertencia
+                            in advertenciasTransicion)
+                        {
+                            advertencias.Add(advertencia);
+                        }
                     }
 
                     #endregion
@@ -527,7 +728,10 @@ VALUES
             {
                 response.isSuccess = false;
                 response.code = 400;
-                response.message = "Configuración de servicio inválida.";
+
+                response.message =
+                    "Configuración de servicio inválida.";
+
                 response.desc = ex.Message;
                 response.data = null;
             }
@@ -551,7 +755,10 @@ VALUES
             {
                 response.isSuccess = false;
                 response.code = 500;
-                response.message = "Error de base de datos al guardar el servicio.";
+
+                response.message =
+                    "Error de base de datos al guardar el servicio.";
+
                 response.desc = null;
                 response.data = null;
             }
@@ -559,7 +766,10 @@ VALUES
             {
                 response.isSuccess = false;
                 response.code = 500;
-                response.message = "Error al registrar o actualizar el servicio.";
+
+                response.message =
+                    "Error al registrar o actualizar el servicio.";
+
                 response.desc = null;
                 response.data = null;
             }
@@ -587,7 +797,7 @@ VALUES
 
                 const string sql = @"
 
-WITH ServiciosBase AS
+;WITH ServiciosBase AS
 (
     SELECT
         S.ServicioId,
@@ -598,52 +808,250 @@ WITH ServiciosBase AS
         S.FechaAlta,
         S.TipoServicioId,
         S.IdActividadServ,
-        S.Direccion
+        S.Direccion,
+
+        ISNULL(
+            S.CantidadEmpleadosRequeridos,
+            0
+        ) AS CantidadLegada
+
     FROM dbo.Servicio S
+),
+HorariosVigentes AS
+(
+    SELECT
+        H.ServicioId,
+        H.ServicioHorarioId
+
+    FROM dbo.Servicios_Horarios H
+
+    WHERE H.Estatus = 1
+      AND H.FechaInicioVigencia <= @FechaActual
+      AND
+      (
+          H.FechaFinVigencia IS NULL
+          OR H.FechaFinVigencia >= @FechaActual
+      )
 ),
 TurnosVigentes AS
 (
     SELECT
-        ST.ServicioTurnoId,
-        ST.ServicioId,
-        ST.DiaSemana,
-        ST.CantidadGuardias,
+        T.ServicioId,
+        T.ServicioTurnoId,
+        T.CantidadGuardias
 
-        DATEDIFF(
-            SECOND,
-            CAST('00:00:00' AS TIME),
-            ST.HoraEntrada
-        ) AS InicioSegundo,
+    FROM dbo.Servicios_Turnos T
 
-        DATEDIFF(
-            SECOND,
-            CAST('00:00:00' AS TIME),
-            ST.HoraSalida
-        ) + CASE
-            WHEN ST.CruzaDia = 1 THEN 86400
-            ELSE 0
-        END AS FinSegundo
-
-    FROM dbo.Servicios_Turnos ST
-
-    WHERE ST.Estatus = 1
-      AND ST.FechaInicioVigencia <= @FechaActual
+    WHERE T.Estatus = 1
+      AND T.FechaInicioVigencia <= @FechaActual
       AND
       (
-          ST.FechaFinVigencia IS NULL
-          OR ST.FechaFinVigencia >= @FechaActual
+          T.FechaFinVigencia IS NULL
+          OR T.FechaFinVigencia >= @FechaActual
       )
 ),
 CoberturaBase AS
 (
     SELECT
-        ServicioId,
-        MAX(CantidadGuardias)
+        T.ServicioId,
+
+        MAX(T.CantidadGuardias)
             AS CantidadEmpleadosRequeridos
-    FROM TurnosVigentes
+
+    FROM TurnosVigentes T
+
+    GROUP BY T.ServicioId
+
+    UNION ALL
+
+    SELECT
+        S.ServicioId,
+
+        S.CantidadLegada
+
+    FROM ServiciosBase S
+
+    WHERE EXISTS
+    (
+        SELECT 1
+        FROM HorariosVigentes H
+        WHERE H.ServicioId = S.ServicioId
+    )
+
+    AND NOT EXISTS
+    (
+        SELECT 1
+        FROM TurnosVigentes T
+        WHERE T.ServicioId = S.ServicioId
+    )
+),
+IntervalosEfectivos AS
+(
+    SELECT
+        S.ServicioId,
+        E.Tipo,
+        E.RegistroId,
+        E.FechaOperativa,
+        E.FechaInicioVigencia,
+        E.FechaFinVigencia,
+        E.InicioOriginal,
+        E.FinOriginal,
+        E.InicioEfectivo,
+        E.FinEfectivo,
+        E.CantidadGuardias,
+        E.ProvieneDiaAnterior,
+        E.InicioDiferido,
+
+        S.CantidadLegada
+
+    FROM ServiciosBase S
+
+    CROSS APPLY
+        dbo.FN_Servicio_IntervalosEfectivos
+        (
+            S.ServicioId,
+            @FechaActual
+        ) E
+
+    WHERE S.Estatus = 1
+),
+IntervalosRequeridosBase AS
+(
+    SELECT
+        E.ServicioId,
+        E.Tipo,
+        E.RegistroId,
+        E.FechaOperativa,
+        E.InicioEfectivo,
+        E.FinEfectivo,
+
+        E.CantidadGuardias
+
+    FROM IntervalosEfectivos E
+
+    WHERE E.Tipo = 'TURNO'
+
+    UNION ALL
+
+    SELECT
+        E.ServicioId,
+        E.Tipo,
+        E.RegistroId,
+        E.FechaOperativa,
+        E.InicioEfectivo,
+        E.FinEfectivo,
+
+        E.CantidadLegada AS CantidadGuardias
+
+    FROM IntervalosEfectivos E
+
+    WHERE E.Tipo = 'HORARIO'
+
+      AND NOT EXISTS
+      (
+          SELECT 1
+
+          FROM dbo.Servicios_Turnos T
+
+          WHERE T.ServicioId = E.ServicioId
+            AND T.Estatus = 1
+
+            AND T.FechaInicioVigencia <= E.FechaOperativa
+
+            AND
+            (
+                T.FechaFinVigencia IS NULL
+                OR T.FechaFinVigencia >= E.FechaOperativa
+            )
+      )
+),
+IntervalosRequeridos AS
+(
+    SELECT
+        ROW_NUMBER() OVER
+        (
+            ORDER BY
+                I.ServicioId,
+                I.InicioEfectivo,
+                I.FinEfectivo,
+                I.Tipo,
+                I.RegistroId,
+                I.FechaOperativa
+        ) AS IntervaloId,
+
+        I.ServicioId,
+        I.Tipo,
+        I.RegistroId,
+        I.CantidadGuardias,
+        I.InicioEfectivo,
+        I.FinEfectivo
+
+    FROM IntervalosRequeridosBase I
+
+    WHERE I.FinEfectivo > I.InicioEfectivo
+),
+CoberturaDia AS
+(
+    SELECT
+        ServicioId,
+
+        MAX(CantidadGuardias)
+            AS CantidadGuardiasRequeridosDia
+
+    FROM IntervalosRequeridos
+
     GROUP BY ServicioId
 ),
-EmpleadoBase AS
+OperacionDia AS
+(
+    SELECT
+        ServicioId,
+
+        CAST(1 AS BIT)
+            AS TieneOperacionDia,
+
+        CAST(
+            MAX
+            (
+                CASE
+                    WHEN InicioDiferido = 1
+                        THEN 1
+
+                    WHEN ProvieneDiaAnterior = 1
+                     AND FechaFinVigencia = FechaOperativa
+                        THEN 1
+
+                    ELSE 0
+                END
+            )
+            AS BIT
+        ) AS TieneTransicionNocturna
+
+    FROM IntervalosEfectivos
+
+    GROUP BY ServicioId
+),
+
+-- ============================================
+-- ASIGNACIONES DE PERSONAL
+-- Evaluación provisional hasta el Punto 2.
+-- ============================================
+
+FechasAsignacion AS
+(
+    SELECT
+        DATEADD(
+            DAY,
+            -1,
+            CAST(@FechaActual AS DATE)
+        ) AS FechaOperativa
+
+    UNION ALL
+
+    SELECT
+        CAST(@FechaActual AS DATE)
+),
+EmpleadoIntervalos AS
 (
     SELECT
         SE.ServicioId,
@@ -653,196 +1061,193 @@ EmpleadoBase AS
             SE.EmpleadoId
         ) AS EmpleadoCoberturaId,
 
-        DATEDIFF(
-            SECOND,
-            CAST('00:00:00' AS TIME),
-            SE.HoraEntrada
-        ) AS InicioSegundo,
+        DATEADD(
+            DAY,
+            DATEDIFF(
+                DAY,
+                CONVERT(DATE, '19000101', 112),
+                F.FechaOperativa
+            ),
+            CAST(SE.HoraEntrada AS DATETIME2(7))
+        ) AS InicioIntervalo,
 
-        DATEDIFF(
-            SECOND,
-            CAST('00:00:00' AS TIME),
-            SE.HoraSalida
-        ) + CASE
-            WHEN SE.SalidaDiaSiguiente = 1 THEN 86400
-            ELSE 0
-        END AS FinSegundo
+        DATEADD(
+            DAY,
+            DATEDIFF(
+                DAY,
+                CONVERT(DATE, '19000101', 112),
+                F.FechaOperativa
+            )
+            + CASE
+                WHEN SE.SalidaDiaSiguiente = 1
+                    THEN 1
+                ELSE 0
+              END,
+
+            CAST(SE.HoraSalida AS DATETIME2(7))
+        ) AS FinIntervalo
 
     FROM dbo.ServicioEmpleado SE
 
-    WHERE SE.FechaInicio <= @FechaActual
+    CROSS JOIN FechasAsignacion F
+
+    WHERE CAST(SE.FechaInicio AS DATE) <= F.FechaOperativa
+
       AND
       (
           SE.FechaFin IS NULL
-          OR SE.FechaFin >= @FechaActual
-      )
-),
-EmpleadoIntervalos AS
-(
-    SELECT
-        EB.ServicioId,
-        EB.EmpleadoCoberturaId,
-
-        EB.InicioSegundo +
-            D.Desplazamiento AS InicioSegundo,
-
-        EB.FinSegundo +
-            D.Desplazamiento AS FinSegundo
-
-    FROM EmpleadoBase EB
-
-    CROSS JOIN
-    (
-        VALUES
-            (-86400),
-            (0),
-            (86400)
-    ) D(Desplazamiento)
-
-    WHERE EB.FinSegundo > EB.InicioSegundo
-),
-SupervisorBase AS
-(
-    SELECT
-        SS.ServicioId,
-        SS.SupervisorEmpleadoId,
-
-        DATEDIFF(
-            SECOND,
-            CAST('00:00:00' AS TIME),
-            SS.HoraEntrada
-        ) AS InicioSegundo,
-
-        DATEDIFF(
-            SECOND,
-            CAST('00:00:00' AS TIME),
-            SS.HoraSalida
-        ) + CASE
-            WHEN SS.SalidaDiaSiguiente = 1 THEN 86400
-            ELSE 0
-        END AS FinSegundo
-
-    FROM dbo.ServicioSupervisor SS
-
-    WHERE SS.FechaInicio <= @FechaActual
-      AND
-      (
-          SS.FechaFin IS NULL
-          OR SS.FechaFin >= @FechaActual
+          OR CAST(SE.FechaFin AS DATE) >= F.FechaOperativa
       )
 ),
 SupervisorIntervalos AS
 (
     SELECT
-        SB.ServicioId,
-        SB.SupervisorEmpleadoId,
+        SS.ServicioId,
+        SS.SupervisorEmpleadoId,
 
-        SB.InicioSegundo +
-            D.Desplazamiento AS InicioSegundo,
+        DATEADD(
+            DAY,
+            DATEDIFF(
+                DAY,
+                CONVERT(DATE, '19000101', 112),
+                F.FechaOperativa
+            ),
+            CAST(SS.HoraEntrada AS DATETIME2(7))
+        ) AS InicioIntervalo,
 
-        SB.FinSegundo +
-            D.Desplazamiento AS FinSegundo
+        DATEADD(
+            DAY,
+            DATEDIFF(
+                DAY,
+                CONVERT(DATE, '19000101', 112),
+                F.FechaOperativa
+            )
+            + CASE
+                WHEN SS.SalidaDiaSiguiente = 1
+                    THEN 1
+                ELSE 0
+              END,
 
-    FROM SupervisorBase SB
+            CAST(SS.HoraSalida AS DATETIME2(7))
+        ) AS FinIntervalo
 
-    CROSS JOIN
-    (
-        VALUES
-            (-86400),
-            (0),
-            (86400)
-    ) D(Desplazamiento)
+    FROM dbo.ServicioSupervisor SS
 
-    WHERE SB.FinSegundo > SB.InicioSegundo
+    CROSS JOIN FechasAsignacion F
+
+    WHERE CAST(SS.FechaInicio AS DATE) <= F.FechaOperativa
+
+      AND
+      (
+          SS.FechaFin IS NULL
+          OR CAST(SS.FechaFin AS DATE) >= F.FechaOperativa
+      )
 ),
+
+-- ============================================
+-- SEGMENTACIÓN DE INTERVALOS EFECTIVOS
+-- ============================================
+
 Puntos AS
 (
     SELECT
-        T.ServicioTurnoId,
-        T.ServicioId,
-        T.DiaSemana,
-        T.CantidadGuardias,
-        T.InicioSegundo AS Punto
-    FROM TurnosVigentes T
+        I.IntervaloId,
+        I.ServicioId,
+        I.CantidadGuardias,
+        I.InicioEfectivo AS Punto
+
+    FROM IntervalosRequeridos I
 
     UNION
 
     SELECT
-        T.ServicioTurnoId,
-        T.ServicioId,
-        T.DiaSemana,
-        T.CantidadGuardias,
-        T.FinSegundo
-    FROM TurnosVigentes T
+        I.IntervaloId,
+        I.ServicioId,
+        I.CantidadGuardias,
+        I.FinEfectivo
+
+    FROM IntervalosRequeridos I
 
     UNION
 
     SELECT
-        T.ServicioTurnoId,
-        T.ServicioId,
-        T.DiaSemana,
-        T.CantidadGuardias,
-        EI.InicioSegundo
-    FROM TurnosVigentes T
-    INNER JOIN EmpleadoIntervalos EI
-        ON EI.ServicioId = T.ServicioId
-       AND EI.InicioSegundo > T.InicioSegundo
-       AND EI.InicioSegundo < T.FinSegundo
+        I.IntervaloId,
+        I.ServicioId,
+        I.CantidadGuardias,
+        E.InicioIntervalo
+
+    FROM IntervalosRequeridos I
+
+    INNER JOIN EmpleadoIntervalos E
+        ON E.ServicioId = I.ServicioId
+       AND E.InicioIntervalo > I.InicioEfectivo
+       AND E.InicioIntervalo < I.FinEfectivo
+
+    WHERE E.FinIntervalo > E.InicioIntervalo
 
     UNION
 
     SELECT
-        T.ServicioTurnoId,
-        T.ServicioId,
-        T.DiaSemana,
-        T.CantidadGuardias,
-        EI.FinSegundo
-    FROM TurnosVigentes T
-    INNER JOIN EmpleadoIntervalos EI
-        ON EI.ServicioId = T.ServicioId
-       AND EI.FinSegundo > T.InicioSegundo
-       AND EI.FinSegundo < T.FinSegundo
+        I.IntervaloId,
+        I.ServicioId,
+        I.CantidadGuardias,
+        E.FinIntervalo
+
+    FROM IntervalosRequeridos I
+
+    INNER JOIN EmpleadoIntervalos E
+        ON E.ServicioId = I.ServicioId
+       AND E.FinIntervalo > I.InicioEfectivo
+       AND E.FinIntervalo < I.FinEfectivo
+
+    WHERE E.FinIntervalo > E.InicioIntervalo
 
     UNION
 
     SELECT
-        T.ServicioTurnoId,
-        T.ServicioId,
-        T.DiaSemana,
-        T.CantidadGuardias,
-        SI.InicioSegundo
-    FROM TurnosVigentes T
-    INNER JOIN SupervisorIntervalos SI
-        ON SI.ServicioId = T.ServicioId
-       AND SI.InicioSegundo > T.InicioSegundo
-       AND SI.InicioSegundo < T.FinSegundo
+        I.IntervaloId,
+        I.ServicioId,
+        I.CantidadGuardias,
+        S.InicioIntervalo
+
+    FROM IntervalosRequeridos I
+
+    INNER JOIN SupervisorIntervalos S
+        ON S.ServicioId = I.ServicioId
+       AND S.InicioIntervalo > I.InicioEfectivo
+       AND S.InicioIntervalo < I.FinEfectivo
+
+    WHERE S.FinIntervalo > S.InicioIntervalo
 
     UNION
 
     SELECT
-        T.ServicioTurnoId,
-        T.ServicioId,
-        T.DiaSemana,
-        T.CantidadGuardias,
-        SI.FinSegundo
-    FROM TurnosVigentes T
-    INNER JOIN SupervisorIntervalos SI
-        ON SI.ServicioId = T.ServicioId
-       AND SI.FinSegundo > T.InicioSegundo
-       AND SI.FinSegundo < T.FinSegundo
+        I.IntervaloId,
+        I.ServicioId,
+        I.CantidadGuardias,
+        S.FinIntervalo
+
+    FROM IntervalosRequeridos I
+
+    INNER JOIN SupervisorIntervalos S
+        ON S.ServicioId = I.ServicioId
+       AND S.FinIntervalo > I.InicioEfectivo
+       AND S.FinIntervalo < I.FinEfectivo
+
+    WHERE S.FinIntervalo > S.InicioIntervalo
 ),
 Segmentos AS
 (
     SELECT
-        P.ServicioTurnoId,
+        P.IntervaloId,
         P.ServicioId,
-        P.DiaSemana,
         P.CantidadGuardias,
+
         P.Punto AS InicioSegmento,
 
         LEAD(P.Punto) OVER
         (
-            PARTITION BY P.ServicioTurnoId
+            PARTITION BY P.IntervaloId
             ORDER BY P.Punto
         ) AS FinSegmento
 
@@ -858,85 +1263,133 @@ Evaluacion AS
             WHEN EXISTS
             (
                 SELECT 1
+
                 FROM SupervisorIntervalos SI
+
                 WHERE SI.ServicioId = SEG.ServicioId
-                  AND SI.InicioSegundo <= SEG.InicioSegmento
-                  AND SI.FinSegundo >= SEG.FinSegmento
+
+                  AND SI.InicioIntervalo <= SEG.InicioSegmento
+
+                  AND SI.FinIntervalo >= SEG.FinSegmento
             )
             THEN 0
             ELSE 1
         END AS FaltaSupervisor,
 
         (
-            SELECT COUNT(
-                DISTINCT EI.EmpleadoCoberturaId
-            )
+            SELECT
+                COUNT(
+                    DISTINCT EI.EmpleadoCoberturaId
+                )
+
             FROM EmpleadoIntervalos EI
+
             WHERE EI.ServicioId = SEG.ServicioId
-              AND EI.InicioSegundo <= SEG.InicioSegmento
-              AND EI.FinSegundo >= SEG.FinSegmento
+
+              AND EI.InicioIntervalo <= SEG.InicioSegmento
+
+              AND EI.FinIntervalo >= SEG.FinSegmento
+
         ) AS CantidadCobertura
 
     FROM Segmentos SEG
 
     WHERE SEG.FinSegmento IS NOT NULL
+
       AND SEG.FinSegmento > SEG.InicioSegmento
 ),
 Incidencias AS
 (
     SELECT
-        SB.ServicioId,
+        S.ServicioId,
 
         ISNULL(
             MAX(E.FaltaSupervisor),
             0
         ) AS FaltaSupervisor,
 
-        ISNULL(MAX(
-            CASE
-                WHEN E.CantidadCobertura <
-                     E.CantidadGuardias
-                THEN 1
-                ELSE 0
-            END
-        ), 0) AS FaltaCobertura,
+        ISNULL(
+            MAX
+            (
+                CASE
+                    WHEN E.CantidadCobertura <
+                         E.CantidadGuardias
+                        THEN 1
+                    ELSE 0
+                END
+            ),
+            0
+        ) AS FaltaCobertura,
 
-        ISNULL(MAX(
-            CASE
-                WHEN E.CantidadCobertura >
-                     E.CantidadGuardias
-                THEN 1
-                ELSE 0
-            END
-        ), 0) AS ExcesoCobertura
+        ISNULL(
+            MAX
+            (
+                CASE
+                    WHEN E.CantidadCobertura >
+                         E.CantidadGuardias
+                        THEN 1
+                    ELSE 0
+                END
+            ),
+            0
+        ) AS ExcesoCobertura
 
-    FROM ServiciosBase SB
+    FROM ServiciosBase S
 
     LEFT JOIN Evaluacion E
-        ON E.ServicioId = SB.ServicioId
+        ON E.ServicioId = S.ServicioId
 
-    GROUP BY SB.ServicioId
+    GROUP BY S.ServicioId
 ),
 EstatusOperativo AS
 (
     SELECT
-        I.ServicioId,
+        S.ServicioId,
 
         CASE
+            WHEN S.Estatus = 0
+                THEN 6
+
+            WHEN CB.ServicioId IS NULL
+             AND OD.ServicioId IS NULL
+                THEN 7
+
+            WHEN OD.ServicioId IS NULL
+                THEN 8
+
             WHEN I.FaltaSupervisor +
                  I.FaltaCobertura +
                  I.ExcesoCobertura > 1
                 THEN 5
 
-            WHEN I.FaltaSupervisor = 1 THEN 2
-            WHEN I.FaltaCobertura = 1 THEN 3
-            WHEN I.ExcesoCobertura = 1 THEN 4
+            WHEN I.FaltaSupervisor = 1
+                THEN 2
+
+            WHEN I.FaltaCobertura = 1
+                THEN 3
+
+            WHEN I.ExcesoCobertura = 1
+                THEN 4
 
             ELSE 1
         END AS EstatusOperativo
 
-    FROM Incidencias I
+    FROM ServiciosBase S
+
+    LEFT JOIN CoberturaBase CB
+        ON CB.ServicioId = S.ServicioId
+
+    LEFT JOIN OperacionDia OD
+        ON OD.ServicioId = S.ServicioId
+
+    INNER JOIN Incidencias I
+        ON I.ServicioId = S.ServicioId
 )
+
+-- ============================================
+-- RESULTADO FINAL
+-- ============================================
+
 SELECT
     S.ServicioId,
     S.ClienteId,
@@ -952,30 +1405,43 @@ SELECT
     ISNULL(TS.Nombre, '')
         AS TipoServicioNombre,
 
-    ISNULL(CB.CantidadEmpleadosRequeridos, 0)
-        AS CantidadEmpleadosRequeridos,
+    ISNULL(
+        CB.CantidadEmpleadosRequeridos,
+        0
+    ) AS CantidadEmpleadosRequeridos,
 
     S.IdActividadServ,
     S.Direccion,
 
     EO.EstatusOperativo,
 
-    CASE
-        WHEN S.Estatus = 0
-            THEN 'Servicio inactivo'
+    CASE EO.EstatusOperativo
+        WHEN 1 THEN 'Ok'
+        WHEN 2 THEN 'Falta Supervisor'
+        WHEN 3 THEN 'Falta cobertura'
+        WHEN 4 THEN 'Exceso de cobertura'
+        WHEN 5 THEN 'Varias incidencias'
+        WHEN 6 THEN 'Servicio inactivo'
+        WHEN 7 THEN 'Sin configuracion vigente'
+        WHEN 8 THEN 'Sin operacion programada para hoy'
+    END AS DesEstatusOp,
 
-        WHEN CB.ServicioId IS NULL
-            THEN 'Sin configuracion vigente'
+    @FechaActual AS FechaConsultaEfectiva,
 
-        ELSE
-            CASE EO.EstatusOperativo
-                WHEN 1 THEN 'Ok'
-                WHEN 2 THEN 'Falta Supervisor'
-                WHEN 3 THEN 'Falta cobertura'
-                WHEN 4 THEN 'Exceso de cobertura'
-                WHEN 5 THEN 'Varias incidencias'
-            END
-    END AS DesEstatusOp
+    ISNULL(
+        CD.CantidadGuardiasRequeridosDia,
+        0
+    ) AS CantidadGuardiasRequeridosDia,
+
+    CAST(
+        ISNULL(OD.TieneOperacionDia, 0)
+        AS BIT
+    ) AS TieneOperacionDia,
+
+    CAST(
+        ISNULL(OD.TieneTransicionNocturna, 0)
+        AS BIT
+    ) AS TieneTransicionNocturna
 
 FROM ServiciosBase S
 
@@ -984,6 +1450,12 @@ LEFT JOIN dbo.CAT_TipoServicio TS
 
 LEFT JOIN CoberturaBase CB
     ON CB.ServicioId = S.ServicioId
+
+LEFT JOIN CoberturaDia CD
+    ON CD.ServicioId = S.ServicioId
+
+LEFT JOIN OperacionDia OD
+    ON OD.ServicioId = S.ServicioId
 
 INNER JOIN EstatusOperativo EO
     ON EO.ServicioId = S.ServicioId
@@ -997,12 +1469,19 @@ ORDER BY
                     FechaActual = DateTime.Today
                 };
 
+                using var tx = conn.BeginTransaction(
+                    System.Data.IsolationLevel.Serializable);
+
                 var result =
-                    await conn.QueryAsync<ListadoServicioResponse>(
+                    (await conn.QueryAsync<ListadoServicioResponse>(
                         new CommandDefinition(
                             sql,
                             parametros,
-                            cancellationToken: ct));
+                            transaction: tx,
+                            cancellationToken: ct)))
+                    .ToList();
+
+                tx.Commit();
 
                 response.isSuccess = true;
                 response.code = 200;
@@ -1011,7 +1490,7 @@ ORDER BY
                     "Listado de servicios obtenido correctamente.";
 
                 response.desc = null;
-                response.data = result.ToList();
+                response.data = result;
             }
             catch (OperationCanceledException)
                 when (ct.IsCancellationRequested)
@@ -1069,6 +1548,16 @@ ORDER BY
 
             try
             {
+                DateTime fechaConsulta =
+                    (request.FechaConsulta ?? DateTime.Today).Date;
+
+                if (fechaConsulta <= DateTime.MinValue.Date ||
+                    fechaConsulta >= DateTime.MaxValue.Date)
+                {
+                    throw new ArgumentException(
+                        "La fecha de consulta se encuentra fuera del rango permitido.");
+                }
+
                 using var conn = new SqlConnection(_csCerberus);
 
                 await conn.OpenAsync(ct);
@@ -1077,12 +1566,14 @@ ORDER BY
                 {
                     request.ServicioId,
                     request.IncluirHistorial,
-                    FechaActual = DateTime.Today
+                    FechaActual = fechaConsulta
                 };
 
                 const string sql = @"
 
+-- ============================================
 -- DATOS GENERALES DEL SERVICIO
+-- ============================================
 
 SELECT
     S.ServicioId,
@@ -1099,15 +1590,24 @@ SELECT
     ISNULL(TS.Nombre, '')
         AS TipoServicioNombre,
 
-    ISNULL(CB.CantidadEmpleadosRequeridos, 0)
-        AS CantidadEmpleadosRequeridos,
+    CASE
+        WHEN CB.CantidadEmpleadosRequeridos IS NOT NULL
+            THEN CB.CantidadEmpleadosRequeridos
+
+        WHEN HB.TotalHorarios > 0
+            THEN ISNULL(S.CantidadEmpleadosRequeridos, 0)
+
+        ELSE 0
+    END AS CantidadEmpleadosRequeridos,
 
     S.IdActividadServ,
     S.Direccion,
     S.Latitud,
     S.Longitud,
     S.RadioEntradaMetros,
-    S.EsEventual
+    S.EsEventual,
+
+    @FechaActual AS FechaConsultaEfectiva
 
 FROM dbo.Servicio S
 
@@ -1132,10 +1632,29 @@ OUTER APPLY
       )
 ) CB
 
+OUTER APPLY
+(
+    SELECT
+        COUNT(*) AS TotalHorarios
+
+    FROM dbo.Servicios_Horarios SH
+
+    WHERE SH.ServicioId = S.ServicioId
+      AND SH.Estatus = 1
+      AND SH.FechaInicioVigencia <= @FechaActual
+      AND
+      (
+          SH.FechaFinVigencia IS NULL
+          OR SH.FechaFinVigencia >= @FechaActual
+      )
+) HB
+
 WHERE S.ServicioId = @ServicioId;
 
 
--- HORARIOS OPERATIVOS
+-- ============================================
+-- HORARIOS OPERATIVOS CONFIGURADOS
+-- ============================================
 
 SELECT
     ServicioHorarioId,
@@ -1144,6 +1663,7 @@ SELECT
     HoraInicio,
     HoraFin,
     CruzaDia,
+    Es24Horas,
     FechaInicioVigencia,
     FechaFinVigencia,
     Estatus,
@@ -1155,7 +1675,9 @@ WHERE ServicioId = @ServicioId
   AND
   (
       @IncluirHistorial = 1
+
       OR
+
       (
           Estatus = 1
           AND FechaInicioVigencia <= @FechaActual
@@ -1174,7 +1696,9 @@ ORDER BY
     ServicioHorarioId;
 
 
+-- ============================================
 -- TURNOS CONFIGURADOS
+-- ============================================
 
 SELECT
     ServicioTurnoId,
@@ -1184,6 +1708,7 @@ SELECT
     HoraEntrada,
     HoraSalida,
     CruzaDia,
+    Es24Horas,
     DuracionMinutos,
     DescansoMinutos,
     CantidadGuardias,
@@ -1201,7 +1726,9 @@ WHERE ServicioId = @ServicioId
   AND
   (
       @IncluirHistorial = 1
+
       OR
+
       (
           Estatus = 1
           AND FechaInicioVigencia <= @FechaActual
@@ -1217,7 +1744,70 @@ ORDER BY
     FechaInicioVigencia DESC,
     DiaSemana,
     HoraEntrada,
-    ServicioTurnoId;";
+    ServicioTurnoId;
+
+
+-- ============================================
+-- INTERVALOS EFECTIVOS
+-- ============================================
+
+SELECT
+    E.Tipo,
+    E.ServicioId,
+    E.RegistroId,
+    E.Nombre,
+    E.FechaOperativa,
+    E.CruzaDia,
+    E.Es24Horas,
+
+    CASE
+        WHEN E.Tipo = 'TURNO'
+            THEN E.CantidadGuardias
+
+        WHEN E.Tipo = 'HORARIO'
+         AND NOT EXISTS
+         (
+             SELECT 1
+             FROM dbo.Servicios_Turnos T
+             WHERE T.ServicioId = E.ServicioId
+               AND T.Estatus = 1
+               AND T.FechaInicioVigencia <= E.FechaOperativa
+               AND
+               (
+                   T.FechaFinVigencia IS NULL
+                   OR T.FechaFinVigencia >= E.FechaOperativa
+               )
+         )
+            THEN ISNULL(S.CantidadEmpleadosRequeridos, 0)
+
+        ELSE NULL
+    END AS CantidadGuardias,
+
+    E.FechaInicioVigencia,
+    E.FechaFinVigencia,
+    E.InicioOriginal,
+    E.FinOriginal,
+    E.InicioEfectivo,
+    E.FinEfectivo,
+    E.DuracionEfectivaMinutos,
+    E.ProvieneDiaAnterior,
+    E.InicioDiferido
+
+FROM dbo.FN_Servicio_IntervalosEfectivos
+(
+    @ServicioId,
+    @FechaActual
+) E
+
+INNER JOIN dbo.Servicio S
+    ON S.ServicioId = E.ServicioId
+
+WHERE S.Estatus = 1
+
+ORDER BY
+    E.InicioEfectivo,
+    E.Tipo,
+    E.RegistroId;";
 
                 using var tx = conn.BeginTransaction(
                     System.Data.IsolationLevel.Serializable);
@@ -1245,10 +1835,35 @@ ORDER BY
                             .ReadAsync<ServicioTurnoResponse>())
                             .ToList();
 
+                    var intervalosEfectivos =
+                        (await result
+                            .ReadAsync<ServicioIntervaloEfectivoResponse>())
+                            .ToList();
+
                     if (servicio != null)
                     {
                         servicio.Horarios = horarios;
+
                         servicio.Turnos = turnos;
+
+                        servicio.HorariosEfectivos =
+                            intervalosEfectivos
+                                .Where(x => x.Tipo == "HORARIO")
+                                .OrderBy(x => x.InicioEfectivo)
+                                .ToList();
+
+                        servicio.TurnosEfectivos =
+                            intervalosEfectivos
+                                .Where(x => x.Tipo == "TURNO")
+                                .OrderBy(x => x.InicioEfectivo)
+                                .ToList();
+
+                        servicio.CantidadGuardiasRequeridosDia =
+                            intervalosEfectivos
+                                .Where(x => x.CantidadGuardias.HasValue)
+                                .Select(x => x.CantidadGuardias!.Value)
+                                .DefaultIfEmpty(0)
+                                .Max();
                     }
                 }
 
@@ -1282,6 +1897,17 @@ ORDER BY
             {
                 throw;
             }
+            catch (ArgumentException ex)
+            {
+                response.isSuccess = false;
+                response.code = 400;
+
+                response.message =
+                    "Request inválido.";
+
+                response.desc = ex.Message;
+                response.data = null;
+            }
             catch (SqlException)
             {
                 response.isSuccess = false;
@@ -1312,67 +1938,104 @@ ORDER BY
 
         #region VALIDACIONES DE CONFIGURACION
 
+        private const int MinutosDia = 1440;
+        private const int MinutosSemana = 10080;
+
         private static List<string> ValidarConfiguracion(
             CommitServicioRequest request)
         {
-            if (request == null)
-                throw new ArgumentException(
-                    "El request es obligatorio.");
+            #region VALIDAR DATOS GENERALES
+
+            ArgumentNullException.ThrowIfNull(request);
 
             if (request.ServicioId < 0)
-                throw new ArgumentException(
-                    "ServicioId inválido.");
+                throw new ArgumentException("ServicioId inválido.");
 
             if (request.ClienteId <= 0)
-                throw new ArgumentException(
-                    "ClienteId es obligatorio.");
+                throw new ArgumentException("ClienteId inválido.");
 
             if (string.IsNullOrWhiteSpace(request.NombreServicio) ||
                 request.NombreServicio.Trim().Length > 200)
+            {
                 throw new ArgumentException(
                     "NombreServicio inválido.");
+            }
 
             if (request.Descripcion?.Length > 500)
+            {
                 throw new ArgumentException(
-                    "Descripción demasiado extensa.");
+                    "La descripción excede los 500 caracteres.");
+            }
 
             if (request.TipoServicioId <= 0)
-                throw new ArgumentException(
-                    "TipoServicioId inválido.");
+                throw new ArgumentException("TipoServicioId inválido.");
 
             if (request.IdActividadServ <= 0)
-                throw new ArgumentException(
-                    "IdActividadServ inválido.");
+                throw new ArgumentException("IdActividadServ inválido.");
+
+            #endregion
+
+            #region VALIDAR GEOLOCALIZACION
 
             if (!request.Latitud.HasValue ||
                 !request.Longitud.HasValue ||
                 !request.RadioEntradaMetros.HasValue)
+            {
                 throw new ArgumentException(
-                    "Latitud, longitud y radio de entrada son obligatorios.");
+                    "Latitud, longitud y radio son obligatorios.");
+            }
 
             if (request.Latitud < -90 ||
                 request.Latitud > 90)
+            {
                 throw new ArgumentException(
                     "Latitud fuera de rango.");
+            }
 
             if (request.Longitud < -180 ||
                 request.Longitud > 180)
+            {
                 throw new ArgumentException(
                     "Longitud fuera de rango.");
+            }
 
             if (request.RadioEntradaMetros <= 0)
+            {
                 throw new ArgumentException(
-                    "El radio de entrada debe ser positivo.");
+                    "El radio debe ser mayor a cero.");
+            }
+
+            #endregion
+
+            #region VALIDAR COLECCIONES
 
             if (request.Horarios == null ||
                 request.Horarios.Count == 0)
+            {
                 throw new ArgumentException(
-                    "El servicio debe tener horarios de operación.");
+                    "El servicio debe tener horarios operativos.");
+            }
 
             if (request.Turnos == null ||
                 request.Turnos.Count == 0)
+            {
                 throw new ArgumentException(
                     "El servicio debe tener turnos configurados.");
+            }
+
+            if (request.Horarios.Any(x => x == null))
+            {
+                throw new ArgumentException(
+                    "Existen horarios inválidos.");
+            }
+
+            if (request.Turnos.Any(x => x == null))
+            {
+                throw new ArgumentException(
+                    "Existen turnos inválidos.");
+            }
+
+            #endregion
 
             var advertencias = new List<string>();
 
@@ -1391,25 +2054,27 @@ ORDER BY
         }
 
 
+        #region VALIDAR VIGENCIAS
+
         private static void ValidarVigencias(
             CommitServicioRequest request)
         {
             DateTime hoy = DateTime.Today;
 
-            bool esNuevo = request.ServicioId == 0;
-
             DateTime fechaVigencia =
                 request.Horarios[0].FechaInicioVigencia.Date;
 
-            DateTime fechaMinimaVigencia = esNuevo
+            bool esNuevo = request.ServicioId == 0;
+
+            DateTime fechaMinima = esNuevo
                 ? hoy
                 : hoy.AddDays(1);
 
-            if (fechaVigencia < fechaMinimaVigencia)
+            if (fechaVigencia < fechaMinima)
             {
                 throw new ArgumentException(
                     esNuevo
-                        ? "El servicio no puede iniciar en una fecha pasada."
+                        ? "La vigencia no puede iniciar en una fecha pasada."
                         : "Las modificaciones deben aplicar a partir del día siguiente.");
             }
 
@@ -1417,34 +2082,36 @@ ORDER BY
                 x.FechaInicioVigencia.Date != fechaVigencia))
             {
                 throw new ArgumentException(
-                    "Todos los horarios deben tener la misma fecha de vigencia.");
+                    "Todos los horarios deben compartir la misma vigencia.");
             }
 
             if (request.Turnos.Any(x =>
                 x.FechaInicioVigencia.Date != fechaVigencia))
             {
                 throw new ArgumentException(
-                    "Los turnos deben tener la misma fecha de vigencia que los horarios.");
+                    "Todos los turnos deben compartir la vigencia de los horarios.");
             }
         }
 
+        #endregion
+
+
+        #region VALIDAR HORARIOS OPERATIVOS
 
         private static void ValidarHorariosOperativos(
             List<ServicioHorarioRequest> horarios)
         {
             foreach (var horario in horarios)
             {
-                if (horario.DiaSemana < 1 ||
-                    horario.DiaSemana > 7)
-                {
-                    throw new ArgumentException(
-                        "Los días operativos deben estar entre 1 y 7.");
-                }
+                ValidarDiaSemana(
+                    horario.DiaSemana,
+                    "Horario operativo");
 
                 ValidarHora(
                     horario.HoraInicio,
                     horario.HoraFin,
                     horario.CruzaDia,
+                    horario.Es24Horas,
                     $"Horario del día {horario.DiaSemana}");
             }
 
@@ -1455,64 +2122,77 @@ ORDER BY
                     Fin: x.HoraFin,
                     CruzaDia: x.CruzaDia,
                     Descripcion:
-                        $"Horario del día {x.DiaSemana}"
+                        $"Día {x.DiaSemana}: " +
+                        $"{x.HoraInicio:hh\\:mm} - " +
+                        $"{x.HoraFin:hh\\:mm}"
                 )),
                 "horarios operativos");
         }
 
+        #endregion
+
+
+        #region VALIDAR TURNOS
 
         private static void ValidarTurnos(
             List<ServicioTurnoRequest> turnos)
         {
             foreach (var turno in turnos)
             {
-                if (turno.DiaSemana < 1 ||
-                    turno.DiaSemana > 7)
-                {
-                    throw new ArgumentException(
-                        "Los días de los turnos deben estar entre 1 y 7.");
-                }
-
-                if (string.IsNullOrWhiteSpace(
-                        turno.NombreTurno) ||
+                if (string.IsNullOrWhiteSpace(turno.NombreTurno) ||
                     turno.NombreTurno.Trim().Length > 100)
                 {
                     throw new ArgumentException(
-                        $"Nombre de turno inválido para el día {turno.DiaSemana}.");
+                        "Nombre de turno inválido.");
                 }
 
-                if (turno.DescansoMinutos < 0)
-                {
-                    throw new ArgumentException(
-                        $"Descanso inválido para {turno.NombreTurno}.");
-                }
-
-                if (turno.CantidadGuardias <= 0)
-                {
-                    throw new ArgumentException(
-                        $"Cantidad de guardias inválida para {turno.NombreTurno}.");
-                }
+                ValidarDiaSemana(
+                    turno.DiaSemana,
+                    turno.NombreTurno);
 
                 ValidarHora(
                     turno.HoraEntrada,
                     turno.HoraSalida,
                     turno.CruzaDia,
-                    $"Turno {turno.NombreTurno}");
+                    turno.Es24Horas,
+                    turno.NombreTurno);
 
-                int duracion =
-                    (int)(turno.HoraSalida -
-                          turno.HoraEntrada).TotalMinutes
-                    + (turno.CruzaDia ? 1440 : 0);
-
-                if (turno.DescansoMinutos >= duracion)
+                if (turno.CantidadGuardias <= 0)
                 {
                     throw new ArgumentException(
-                        $"El descanso del turno '{turno.NombreTurno}' " +
-                        "debe ser menor que su duración.");
+                        $"Cantidad de guardias inválida " +
+                        $"para '{turno.NombreTurno}'.");
+                }
+
+                int duracion = ObtenerDuracionMinutos(
+                    turno.HoraEntrada,
+                    turno.HoraSalida,
+                    turno.CruzaDia);
+
+                if (turno.DescansoMinutos < 0 ||
+                    turno.DescansoMinutos >= duracion)
+                {
+                    throw new ArgumentException(
+                        $"Descanso inválido para " +
+                        $"'{turno.NombreTurno}'.");
                 }
             }
+
+            ValidarEmpalmesSemanales(
+                turnos.Select(x => (
+                    DiaSemana: x.DiaSemana,
+                    Inicio: x.HoraEntrada,
+                    Fin: x.HoraSalida,
+                    CruzaDia: x.CruzaDia,
+                    Descripcion: x.NombreTurno
+                )),
+                "turnos");
         }
 
+        #endregion
+
+
+        #region VALIDAR EMPALMES SEMANALES
 
         private static void ValidarEmpalmesSemanales(
             IEnumerable<(
@@ -1523,25 +2203,20 @@ ORDER BY
                 string Descripcion)> elementos,
             string tipo)
         {
-            const int minutosDia = 1440;
-            const int minutosSemana = 10080;
-
             var intervalos = elementos
                 .Select(x =>
                 {
-                    int baseDia =
-                        (x.DiaSemana - 1) * minutosDia;
+                    var intervalo = ObtenerIntervaloSemanal(
+                        x.DiaSemana,
+                        x.Inicio,
+                        x.Fin,
+                        x.CruzaDia);
 
                     return new
                     {
                         x.Descripcion,
-
-                        Inicio = baseDia +
-                            (int)x.Inicio.TotalMinutes,
-
-                        Fin = baseDia +
-                            (int)x.Fin.TotalMinutes +
-                            (x.CruzaDia ? minutosDia : 0)
+                        intervalo.Inicio,
+                        intervalo.Fin
                     };
                 })
                 .OrderBy(x => x.Inicio)
@@ -1556,14 +2231,11 @@ ORDER BY
                 if (actual.Inicio < anterior.Fin)
                 {
                     throw new ArgumentException(
-                        $"Existe un empalme de {tipo}: " +
+                        $"Existe un empalme de {tipo} entre " +
                         $"'{anterior.Descripcion}' y " +
                         $"'{actual.Descripcion}'.");
                 }
             }
-
-            // Validar cruce del último día de la
-            // semana hacia el primer día.
 
             if (intervalos.Count > 0)
             {
@@ -1571,131 +2243,180 @@ ORDER BY
                 var ultimo = intervalos[^1];
 
                 if (ultimo.Fin >
-                    primero.Inicio + minutosSemana)
+                    primero.Inicio + MinutosSemana)
                 {
                     throw new ArgumentException(
                         $"Existe un empalme de {tipo} " +
-                        "entre el último y el primer día de la semana.");
+                        "entre domingo y lunes.");
                 }
             }
         }
 
+        #endregion
+
+
+        #region VALIDAR COBERTURA OPERATIVA
 
         private static void ValidarCoberturaOperativa(
             List<ServicioHorarioRequest> horarios,
             List<ServicioTurnoRequest> turnos,
             List<string> advertencias)
         {
-            const int minutosDia = 1440;
-
-            var turnosUtilizados = new HashSet<int>();
-
-            var turnosIndexados = turnos
-                .Select((turno, indice) => new
+            var franjas = horarios
+                .Select((horario, indice) =>
                 {
-                    Turno = turno,
-                    Indice = indice
+                    var intervalo = ObtenerIntervaloSemanal(
+                        horario.DiaSemana,
+                        horario.HoraInicio,
+                        horario.HoraFin,
+                        horario.CruzaDia);
+
+                    return new
+                    {
+                        Indice = indice,
+                        Horario = horario,
+                        intervalo.Inicio,
+                        intervalo.Fin
+                    };
+                })
+                .OrderBy(x => x.Inicio)
+                .ToList();
+
+            var turnosNormalizados = turnos
+                .Select((turno, indice) =>
+                {
+                    var intervalo = ObtenerIntervaloSemanal(
+                        turno.DiaSemana,
+                        turno.HoraEntrada,
+                        turno.HoraSalida,
+                        turno.CruzaDia);
+
+                    return new
+                    {
+                        Indice = indice,
+                        Turno = turno,
+                        intervalo.Inicio,
+                        intervalo.Fin
+                    };
                 })
                 .ToList();
 
-            foreach (var horario in horarios
-                .OrderBy(x => x.DiaSemana)
-                .ThenBy(x => x.HoraInicio))
+            var asignaciones = new Dictionary<
+                int,
+                List<(
+                    int IndiceTurno,
+                    int Inicio,
+                    int Fin)>>();
+
+            foreach (var franja in franjas)
             {
-                int inicioOperacion =
-                    (int)horario.HoraInicio.TotalMinutes;
+                asignaciones[franja.Indice] =
+                    new List<(int, int, int)>();
+            }
 
-                int finOperacion =
-                    (int)horario.HoraFin.TotalMinutes
-                    + (horario.CruzaDia ? minutosDia : 0);
+            #region IDENTIFICAR FRANJA
 
-                var intervalos = turnosIndexados
-                    .Where(x =>
-                        x.Turno.DiaSemana ==
-                        horario.DiaSemana)
-                    .Select(x =>
+            foreach (var turno in turnosNormalizados)
+            {
+                var coincidencias = new List<(
+                    int IndiceFranja,
+                    int Inicio,
+                    int Fin)>();
+
+                foreach (var franja in franjas)
+                {
+                    foreach (int desplazamiento in new[]
+                    {
+                -MinutosSemana,
+                0,
+                MinutosSemana
+            })
                     {
                         int inicio =
-                            (int)x.Turno.HoraEntrada.TotalMinutes;
+                            turno.Inicio + desplazamiento;
 
                         int fin =
-                            (int)x.Turno.HoraSalida.TotalMinutes
-                            + (x.Turno.CruzaDia ? minutosDia : 0);
+                            turno.Fin + desplazamiento;
 
-                        // Los turnos posteriores a medianoche
-                        // pertenecen al día operativo de origen.
-
-                        if (horario.CruzaDia &&
-                            inicio < inicioOperacion)
+                        if (inicio >= franja.Inicio &&
+                            fin <= franja.Fin)
                         {
-                            inicio += minutosDia;
-                            fin += minutosDia;
+                            coincidencias.Add((
+                                franja.Indice,
+                                inicio,
+                                fin));
                         }
+                    }
+                }
 
-                        return new
-                        {
-                            x.Indice,
-                            x.Turno,
-                            Inicio = inicio,
-                            Fin = fin
-                        };
-                    })
-                    .Where(x =>
-                        x.Inicio >= inicioOperacion &&
-                        x.Fin <= finOperacion)
+                if (coincidencias.Count != 1)
+                {
+                    throw new ArgumentException(
+                        $"El turno '{turno.Turno.NombreTurno}' " +
+                        $"del día {turno.Turno.DiaSemana} " +
+                        "debe pertenecer completamente a una " +
+                        "única franja operativa.");
+                }
+
+                var coincidencia = coincidencias[0];
+
+                asignaciones[coincidencia.IndiceFranja].Add((
+                    turno.Indice,
+                    coincidencia.Inicio,
+                    coincidencia.Fin));
+            }
+
+            #endregion
+
+            #region VALIDAR CONTINUIDAD
+
+            foreach (var franja in franjas)
+            {
+                var intervalos = asignaciones[franja.Indice]
                     .OrderBy(x => x.Inicio)
                     .ThenBy(x => x.Fin)
                     .ToList();
 
-                string descripcionFranja =
-                    $"día {horario.DiaSemana}, " +
-                    $"{horario.HoraInicio:hh\\:mm} a " +
-                    $"{horario.HoraFin:hh\\:mm}";
+                string descripcion =
+                    $"Día {franja.Horario.DiaSemana}: " +
+                    $"{franja.Horario.HoraInicio:hh\\:mm} - " +
+                    $"{franja.Horario.HoraFin:hh\\:mm}";
 
                 if (intervalos.Count == 0)
                 {
                     throw new ArgumentException(
-                        $"No hay turnos configurados para la " +
-                        $"franja operativa del {descripcionFranja}.");
+                        $"La franja '{descripcion}' " +
+                        "no tiene turnos configurados.");
                 }
 
-                int cursor = inicioOperacion;
+                int cursor = franja.Inicio;
 
                 foreach (var intervalo in intervalos)
                 {
-                    if (turnosUtilizados.Contains(
-                        intervalo.Indice))
-                    {
-                        throw new ArgumentException(
-                            $"El turno '{intervalo.Turno.NombreTurno}' " +
-                            "pertenece a más de una franja operativa.");
-                    }
+                    var turno = turnos[intervalo.IndiceTurno];
 
                     if (intervalo.Inicio < cursor)
                     {
                         throw new ArgumentException(
-                            $"Existen turnos simultáneos en la " +
-                            $"franja del {descripcionFranja}.");
+                            $"El turno '{turno.NombreTurno}' " +
+                            "se empalma con otro turno.");
                     }
 
                     if (intervalo.Inicio > cursor)
                     {
                         throw new ArgumentException(
-                            $"Existe un hueco en la configuración " +
-                            $"de turnos del {descripcionFranja}.");
+                            $"Existe un hueco de configuración " +
+                            $"en la franja '{descripcion}'.");
                     }
 
                     cursor = intervalo.Fin;
-
-                    turnosUtilizados.Add(
-                        intervalo.Indice);
                 }
 
-                if (cursor != finOperacion)
+                if (cursor != franja.Fin)
                 {
                     throw new ArgumentException(
                         $"Los turnos no cubren completamente " +
-                        $"la franja del {descripcionFranja}.");
+                        $"la franja '{descripcion}'.");
                 }
 
                 int duracionMaxima = intervalos.Max(
@@ -1708,32 +2429,34 @@ ORDER BY
 
                     if (duracion < duracionMaxima)
                     {
+                        var turno = turnos[intervalo.IndiceTurno];
+
                         advertencias.Add(
-                            $"Día {horario.DiaSemana}: " +
-                            $"el turno '{intervalo.Turno.NombreTurno}' " +
-                            $"tiene {duracion} minutos frente a " +
-                            $"{duracionMaxima} minutos del turno más largo. " +
-                            "Se permite la configuración con jornada reducida.");
+                            $"El turno '{turno.NombreTurno}' " +
+                            $"del día {turno.DiaSemana} tiene " +
+                            $"{duracion} minutos frente a " +
+                            $"{duracionMaxima} minutos del " +
+                            "turno más largo de la franja.");
                     }
                 }
             }
 
-            var turnosFueraDeHorario = turnosIndexados
-                .Where(x =>
-                    !turnosUtilizados.Contains(x.Indice))
-                .ToList();
+            #endregion
+        }
 
-            if (turnosFueraDeHorario.Count > 0)
+        #endregion
+
+
+        #region VALIDACIONES AUXILIARES
+
+        private static void ValidarDiaSemana(
+            byte diaSemana,
+            string descripcion)
+        {
+            if (diaSemana < 1 || diaSemana > 7)
             {
-                string nombres = string.Join(
-                    ", ",
-                    turnosFueraDeHorario.Select(x =>
-                        $"{x.Turno.NombreTurno} " +
-                        $"(día {x.Turno.DiaSemana})"));
-
                 throw new ArgumentException(
-                    "Existen turnos fuera de las franjas " +
-                    $"operativas configuradas: {nombres}.");
+                    $"{descripcion}: día de semana inválido.");
             }
         }
 
@@ -1742,6 +2465,7 @@ ORDER BY
             TimeSpan entrada,
             TimeSpan salida,
             bool cruzaDia,
+            bool es24Horas,
             string descripcion)
         {
             if (entrada < TimeSpan.Zero ||
@@ -1750,18 +2474,38 @@ ORDER BY
                 salida >= TimeSpan.FromDays(1))
             {
                 throw new ArgumentException(
-                    $"{descripcion}: hora fuera del rango válido.");
+                    $"{descripcion}: hora fuera del rango permitido.");
             }
 
             if (entrada.Ticks % TimeSpan.TicksPerMinute != 0 ||
                 salida.Ticks % TimeSpan.TicksPerMinute != 0)
             {
                 throw new ArgumentException(
-                    $"{descripcion}: los horarios deben " +
-                    "expresarse en minutos completos.");
+                    $"{descripcion}: las horas deben expresarse " +
+                    "en minutos completos.");
             }
 
-            if (!cruzaDia && salida <= entrada)
+            if (es24Horas)
+            {
+                if (!cruzaDia || entrada != salida)
+                {
+                    throw new ArgumentException(
+                        $"{descripcion}: una configuración de " +
+                        "24 horas requiere horas iguales " +
+                        "y CruzaDia = true.");
+                }
+
+                return;
+            }
+
+            if (entrada == salida)
+            {
+                throw new ArgumentException(
+                    $"{descripcion}: las horas iguales " +
+                    "requieren Es24Horas = true.");
+            }
+
+            if (!cruzaDia && salida < entrada)
             {
                 throw new ArgumentException(
                     $"{descripcion}: la salida debe ser " +
@@ -1772,23 +2516,55 @@ ORDER BY
             {
                 throw new ArgumentException(
                     $"{descripcion}: CruzaDia no coincide " +
-                    "con las horas.");
+                    "con el intervalo.");
             }
 
-            int duracion =
-                (int)(salida - entrada).TotalMinutes
-                + (cruzaDia ? 1440 : 0);
+            int duracion = ObtenerDuracionMinutos(
+                entrada,
+                salida,
+                cruzaDia);
 
-            if (duracion <= 0 || duracion > 1440)
+            if (duracion <= 0 || duracion >= MinutosDia)
             {
                 throw new ArgumentException(
-                    $"{descripcion}: duración fuera " +
-                    "del rango de 1 a 1440 minutos.");
+                    $"{descripcion}: duración inválida.");
             }
+        }
+
+
+        private static int ObtenerDuracionMinutos(
+            TimeSpan entrada,
+            TimeSpan salida,
+            bool cruzaDia)
+        {
+            return (int)(salida - entrada).TotalMinutes
+                + (cruzaDia ? MinutosDia : 0);
+        }
+
+
+        private static (int Inicio, int Fin)
+            ObtenerIntervaloSemanal(
+                byte diaSemana,
+                TimeSpan entrada,
+                TimeSpan salida,
+                bool cruzaDia)
+        {
+            int baseDia =
+                (diaSemana - 1) * MinutosDia;
+
+            int inicio =
+                baseDia + (int)entrada.TotalMinutes;
+
+            int fin =
+                baseDia + (int)salida.TotalMinutes
+                + (cruzaDia ? MinutosDia : 0);
+
+            return (inicio, fin);
         }
 
         #endregion
 
+        #endregion
 
     }
 }
