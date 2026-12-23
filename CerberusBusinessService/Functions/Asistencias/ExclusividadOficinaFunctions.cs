@@ -163,8 +163,10 @@ WHERE UsuarioAsignado = @UsuarioAsignado
                 diaSemana < 1 ||
                 diaSemana > 7 ||
                 fechaInicio == default ||
-                (fechaFin.HasValue &&
-                 fechaFin.Value.Date < fechaInicio.Date))
+                (
+                    fechaFin.HasValue &&
+                    fechaFin.Value.Date < fechaInicio.Date
+                ))
             {
                 return
                     "Los datos del horario de oficina son inválidos.";
@@ -173,9 +175,14 @@ WHERE UsuarioAsignado = @UsuarioAsignado
             const string sqlEmpleado = @"
 SELECT
     ID,
-    LTRIM(RTRIM(UsuarioAsignado)) AS UsuarioAsignado
+
+    LTRIM(RTRIM(UsuarioAsignado))
+        AS UsuarioAsignado
+
 FROM dbo.DatosGeneralesEmpleado
-WHERE LTRIM(RTRIM(UsuarioAsignado)) = @UsuarioAsignado;";
+
+WHERE LTRIM(RTRIM(UsuarioAsignado)) =
+    @UsuarioAsignado;";
 
             List<EmpleadoExclusividadDto> empleados =
                 (
@@ -208,42 +215,46 @@ WHERE LTRIM(RTRIM(UsuarioAsignado)) = @UsuarioAsignado;";
 
             const string sqlOperativo = @"
 SELECT CASE
+
     WHEN EXISTS
     (
         SELECT 1
+
         FROM dbo.ServicioEmpleado
             WITH (UPDLOCK, HOLDLOCK)
+
         WHERE EmpleadoId = @EmpleadoId
-          AND FechaInicio <=
-              COALESCE(
-                  @FechaFin,
-                  CONVERT(DATE, '99991231', 112)
-              )
-          AND
-          (
-              FechaFin IS NULL
-              OR FechaFin >= @FechaInicio
-          )
+
+            AND FechaInicio <=
+                COALESCE(
+                    @FechaFin,
+                    CONVERT(DATE, '99991231', 112)
+                )
+
+            AND
+            (
+                FechaFin IS NULL
+
+                OR FechaFin >= @FechaInicio
+            )
     )
+
     OR EXISTS
     (
         SELECT 1
-        FROM dbo.ServicioSupervisor
-            WITH (UPDLOCK, HOLDLOCK)
-        WHERE SupervisorEmpleadoId = @EmpleadoId
-          AND FechaInicio <=
-              COALESCE(
-                  @FechaFin,
-                  CONVERT(DATE, '99991231', 112)
-              )
-          AND
-          (
-              FechaFin IS NULL
-              OR FechaFin >= @FechaInicio
-          )
+
+        FROM dbo.FN_Servicio_SupervisionCoincideVigencia
+        (
+            @EmpleadoId,
+            @FechaInicio,
+            @FechaFin
+        )
     )
+
     THEN 1
+
     ELSE 0
+
 END;";
 
             int tieneAsignacionOperativa =
@@ -254,11 +265,9 @@ END;";
                         {
                             EmpleadoId = empleado.ID,
 
-                            FechaInicio =
-                                fechaInicio.Date,
+                            FechaInicio = fechaInicio.Date,
 
-                            FechaFin =
-                                fechaFin?.Date
+                            FechaFin = fechaFin?.Date
                         },
                         transaction,
                         cancellationToken: ct));
@@ -274,21 +283,28 @@ END;";
             const string sqlHorarioExistente = @"
 SELECT TOP (1)
     HorarioOficinaId
+
 FROM dbo.HorariosOficina
     WITH (UPDLOCK, HOLDLOCK)
+
 WHERE UsuarioAsignado = @UsuarioAsignado
-  AND DiaSemana = @DiaSemana
-  AND Estatus = 1
-  AND FechaInicioVigencia <=
-      COALESCE(
-          @FechaFin,
-          CONVERT(DATE, '99991231', 112)
-      )
-  AND
-  (
-      FechaFinVigencia IS NULL
-      OR FechaFinVigencia >= @FechaInicio
-  );";
+
+    AND DiaSemana = @DiaSemana
+
+    AND Estatus = 1
+
+    AND FechaInicioVigencia <=
+        COALESCE(
+            @FechaFin,
+            CONVERT(DATE, '99991231', 112)
+        )
+
+    AND
+    (
+        FechaFinVigencia IS NULL
+
+        OR FechaFinVigencia >= @FechaInicio
+    );";
 
             long? horarioExistente =
                 await conn.ExecuteScalarAsync<long?>(
@@ -301,11 +317,9 @@ WHERE UsuarioAsignado = @UsuarioAsignado
 
                             DiaSemana = diaSemana,
 
-                            FechaInicio =
-                                fechaInicio.Date,
+                            FechaInicio = fechaInicio.Date,
 
-                            FechaFin =
-                                fechaFin?.Date
+                            FechaFin = fechaFin?.Date
                         },
                         transaction,
                         cancellationToken: ct));

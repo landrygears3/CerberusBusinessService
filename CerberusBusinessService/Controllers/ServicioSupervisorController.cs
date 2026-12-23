@@ -52,6 +52,13 @@ namespace CerberusBusinessService.Controllers
         public async Task<
             ResponseModel<List<ServicioSupervisorListadoResponse>>>
             GetServiciosAsignados(
+
+                [FromBody(
+            EmptyBodyBehavior =
+                Microsoft.AspNetCore.Mvc.ModelBinding
+                    .EmptyBodyBehavior.Allow)]
+        ServicioSupervisorListadoRequest? request,
+
                 CancellationToken ct)
         {
             ResponseModel<List<ServicioSupervisorListadoResponse>> response =
@@ -78,8 +85,6 @@ namespace CerberusBusinessService.Controllers
                 response.isSuccess = false;
                 response.code = 401;
                 response.message = "No autorizado";
-                response.desc = null;
-                response.data = null;
 
                 return response;
             }
@@ -91,33 +96,39 @@ namespace CerberusBusinessService.Controllers
             {
                 response.isSuccess = false;
                 response.code = 401;
+
                 response.message =
                     "No fue posible identificar al supervisor autenticado.";
-                response.desc = null;
-                response.data = null;
 
                 return response;
             }
 
             try
             {
-                response =
-                    await _servicioSupervisorFunctions
-                        .ObtenerServiciosAsignadosAsync(
-                            numeroUsuario.Trim(),
-                            ct);
+                return await _servicioSupervisorFunctions
+                    .ObtenerServiciosAsignadosAsync(
+                        numeroUsuario.Trim(),
+                        request?.FechaConsulta,
+                        ct);
+            }
+            catch (OperationCanceledException)
+                when (ct.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
                 response.isSuccess = false;
                 response.code = 500;
+
                 response.message =
                     "Error al obtener los servicios asignados al supervisor.";
+
                 response.desc = ex.Message;
                 response.data = null;
-            }
 
-            return response;
+                return response;
+            }
         }
 
         #endregion
@@ -197,6 +208,180 @@ namespace CerberusBusinessService.Controllers
             }
 
             return response;
+        }
+
+        #endregion
+
+        #region REGISTRAR MOVIMIENTO
+
+        [HttpPost("RegistrarMovimiento")]
+        [Authorize]
+        public async Task<
+            ResponseModel<MovimientoServicioSupervisorResponse>>
+            RegistrarMovimiento(
+                [FromBody]
+        MovimientoServicioSupervisorRequest request,
+                CancellationToken ct)
+        {
+            var response =
+                new ResponseModel<MovimientoServicioSupervisorResponse>();
+
+            string auth =
+                Request.Headers.Authorization.ToString();
+
+            string token =
+                auth.StartsWith(
+                    "Bearer ",
+                    StringComparison.OrdinalIgnoreCase)
+                    ? auth["Bearer ".Length..].Trim()
+                    : auth.Trim();
+
+            bool allowed =
+                await _abac.CheckAsync(
+                    ACTIVIDAD_ASIGNAR,
+                    token,
+                    ct);
+
+            if (!allowed)
+            {
+                response.isSuccess = false;
+                response.code = 401;
+                response.message = "No autorizado.";
+                response.desc = null;
+                response.data = null;
+
+                return response;
+            }
+
+            string? numeroUsuario =
+                User.FindFirst("num")?.Value;
+
+            if (string.IsNullOrWhiteSpace(numeroUsuario))
+            {
+                response.isSuccess = false;
+                response.code = 401;
+
+                response.message =
+                    "No fue posible identificar al usuario autenticado.";
+
+                response.data = null;
+
+                return response;
+            }
+
+            try
+            {
+                return await _servicioSupervisorFunctions
+                    .RegistrarMovimientoAsync(
+                        request,
+                        numeroUsuario.Trim(),
+                        ct);
+            }
+            catch (OperationCanceledException)
+                when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                response.isSuccess = false;
+                response.code = 500;
+
+                response.message =
+                    "Error al registrar el movimiento del supervisor.";
+
+                response.desc = ex.Message;
+                response.data = null;
+
+                return response;
+            }
+        }
+
+        #endregion
+
+        #region OBTENER CONFIGURACION SUPERVISION
+
+        [HttpPost("GetConfiguracionSupervision")]
+        [Authorize]
+        public async Task<
+            ResponseModel<ConfiguracionSupervisionResponse>>
+            GetConfiguracionSupervision(
+                [FromBody]
+        ConfiguracionSupervisionRequest request,
+                CancellationToken ct)
+        {
+            var response =
+                new ResponseModel<ConfiguracionSupervisionResponse>();
+
+            string auth =
+                Request.Headers.Authorization.ToString();
+
+            string token =
+                auth.StartsWith(
+                    "Bearer ",
+                    StringComparison.OrdinalIgnoreCase)
+                    ? auth["Bearer ".Length..].Trim()
+                    : auth.Trim();
+
+            bool allowed =
+                await _abac.CheckAsync(
+                    ACTIVIDAD_ASIGNAR,
+                    token,
+                    ct);
+
+            if (!allowed)
+            {
+                response.isSuccess = false;
+                response.code = 401;
+                response.message = "No autorizado.";
+                response.desc = null;
+                response.data = null;
+
+                return response;
+            }
+
+            string? numeroUsuario =
+                User.FindFirst("num")?.Value;
+
+            if (string.IsNullOrWhiteSpace(numeroUsuario))
+            {
+                response.isSuccess = false;
+                response.code = 401;
+
+                response.message =
+                    "No fue posible identificar al usuario autenticado.";
+
+                response.desc = null;
+                response.data = null;
+
+                return response;
+            }
+
+            try
+            {
+                return await _servicioSupervisorFunctions
+                    .ObtenerConfiguracionSupervisionAsync(
+                        request,
+                        ct);
+            }
+            catch (OperationCanceledException)
+                when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                response.isSuccess = false;
+                response.code = 500;
+
+                response.message =
+                    "Error al obtener la configuración de supervisión.";
+
+                response.desc = ex.Message;
+                response.data = null;
+
+                return response;
+            }
         }
 
         #endregion

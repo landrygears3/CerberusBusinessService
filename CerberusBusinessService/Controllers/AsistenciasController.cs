@@ -189,32 +189,38 @@ namespace CerberusBusinessService.Controllers
                 CheckOutRelevoRequest request,
                 CancellationToken ct)
         {
+            #region VALIDAR TOKEN
+
             if (!TryGetBearerToken(
                 out string authorization,
                 out _))
             {
-                return CrearError<
-                    CheckOutRelevoResponse>(
+                return CrearError<CheckOutRelevoResponse>(
                     401,
                     "No fue posible obtener un token de autorización válido.");
             }
 
+            #endregion
+
+            #region USUARIO AUTENTICADO
+
             string? numeroUsuario =
                 ObtenerNumeroUsuario();
 
-            if (string.IsNullOrWhiteSpace(
-                numeroUsuario))
+            if (string.IsNullOrWhiteSpace(numeroUsuario))
             {
-                return CrearError<
-                    CheckOutRelevoResponse>(
+                return CrearError<CheckOutRelevoResponse>(
                     401,
-                    "No fue posible identificar al usuario autenticado.");
+                    "No fue posible identificar al empleado.");
             }
+
+            #endregion
+
+            #region VALIDAR REQUEST
 
             if (request == null)
             {
-                return CrearError<
-                    CheckOutRelevoResponse>(
+                return CrearError<CheckOutRelevoResponse>(
                     400,
                     "El request es obligatorio.");
             }
@@ -222,16 +228,19 @@ namespace CerberusBusinessService.Controllers
             if (request.ServicioEmpleadoAfectadoId.HasValue &&
                 request.ServicioEmpleadoAfectadoId.Value <= 0)
             {
-                return CrearError<
-                    CheckOutRelevoResponse>(
+                return CrearError<CheckOutRelevoResponse>(
                     400,
                     "ServicioEmpleadoAfectadoId es inválido.");
             }
 
+            #endregion
+
+            #region PROCESAR CHECK-OUT
+
             try
             {
                 return await _asistenciasFunctions
-                    .ProcesarCheckOutSinRelevoAsync(
+                    .ProcesarCheckOutPorOrigenAsync(
                         request,
                         numeroUsuario,
                         authorization,
@@ -239,19 +248,19 @@ namespace CerberusBusinessService.Controllers
             }
             catch (OperationCanceledException)
             {
-                return CrearError<
-                    CheckOutRelevoResponse>(
+                return CrearError<CheckOutRelevoResponse>(
                     408,
                     "La operación de Check-Out fue cancelada.");
             }
             catch (Exception ex)
             {
-                return CrearError<
-                    CheckOutRelevoResponse>(
+                return CrearError<CheckOutRelevoResponse>(
                     500,
                     "Error al procesar el Check-Out.",
                     ex.Message);
             }
+
+            #endregion
         }
 
         #endregion

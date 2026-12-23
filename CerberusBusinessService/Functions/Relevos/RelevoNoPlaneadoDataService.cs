@@ -846,43 +846,62 @@ WHERE Clave = @Clave
                 CancellationToken ct,
                 SqlTransaction? transaction = null)
         {
+            // Se conserva el parámetro por compatibilidad
+            // con los métodos existentes.
+            _ = fecha;
+
             const string sql = @"
+DECLARE @ServicioBloqueado INT;
+
 SELECT
+    @ServicioBloqueado = ServicioId
+
+FROM dbo.Servicio WITH (UPDLOCK, HOLDLOCK)
+
+WHERE ServicioId = @ServicioId;
+
+DECLARE @FechaHoraAutorizacion DATETIME2(7) =
+    SYSDATETIME();
+
+SELECT CONVERT(
+    BIT,
     CASE
         WHEN EXISTS
         (
             SELECT 1
-            FROM dbo.ServicioSupervisor
-            WHERE ServicioId =
-                  @ServicioId
-              AND SupervisorEmpleadoId =
-                  @SupervisorEmpleadoId
-              AND FechaInicio <=
-                  @Fecha
-              AND
-              (
-                  FechaFin IS NULL
-                  OR FechaFin >=
-                     @Fecha
-              )
+
+            FROM dbo.Servicio S
+                WITH (UPDLOCK, HOLDLOCK)
+
+            CROSS APPLY dbo.FN_Servicio_SupervisionJornadas
+            (
+                S.ServicioId,
+                @SupervisorEmpleadoId,
+                CONVERT(DATE, @FechaHoraAutorizacion)
+            ) J
+
+            WHERE S.ServicioId = @ServicioId
+
+                AND J.InicioJornada <=
+                    @FechaHoraAutorizacion
+
+                AND J.FinJornada >
+                    @FechaHoraAutorizacion
         )
-        THEN CAST(1 AS BIT)
-        ELSE CAST(0 AS BIT)
-    END;";
+            THEN 1
+        ELSE 0
+    END
+);";
 
             return await conn.ExecuteScalarAsync<bool>(
                 new CommandDefinition(
                     sql,
                     new
                     {
-                        ServicioId =
-                            servicioId,
+                        ServicioId = servicioId,
 
                         SupervisorEmpleadoId =
-                            supervisorEmpleadoId,
-
-                        Fecha =
-                            fecha.Date
+                            supervisorEmpleadoId
                     },
                     transaction,
                     cancellationToken: ct));

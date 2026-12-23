@@ -130,22 +130,10 @@ WHERE LTRIM(RTRIM(UsuarioAsignado)) = @NumeroUsuario;";
                 int supervisorEmpleadoId,
                 CancellationToken ct)
         {
-            /*
-             * IMPORTANTE:
-             *
-             * El permiso ABAC determina si puede utilizar
-             * la función.
-             *
-             * ServicioSupervisor determina sobre cuáles
-             * servicios puede ejercer esa función.
-             *
-             * Un Supervisor Operativo que no esté asignado
-             * directamente como supervisor de un servicio
-             * no obtiene las asistencias de los supervisores
-             * que tiene debajo.
-             */
-
             const string sql = @"
+DECLARE @FechaHoraAutorizacion DATETIME2(7) =
+    SYSDATETIME();
+
 SELECT
     A.AsistenciaId,
     A.ServicioEmpleadoId,
@@ -159,26 +147,34 @@ SELECT
     A.EsRetardo,
     A.MinutosRetardo,
     A.Estatus
+
 FROM dbo.Asistencia A
+
 WHERE A.Estatus = @EstatusPendienteAutorizar
-  AND A.FechaHoraCheckOut IS NULL
-  AND EXISTS
-  (
-      SELECT 1
-      FROM dbo.ServicioSupervisor SS
-      WHERE SS.ServicioId = A.ServicioId
-        AND SS.SupervisorEmpleadoId = @SupervisorEmpleadoId
-        AND SS.FechaInicio <= A.FechaTurno
-        AND
+
+    AND A.FechaHoraCheckOut IS NULL
+
+    AND EXISTS
+    (
+        SELECT 1
+
+        FROM dbo.FN_Servicio_SupervisionJornadas
         (
-            SS.FechaFin IS NULL
-            OR SS.FechaFin >= A.FechaTurno
-        )
-  )
+            A.ServicioId,
+            @SupervisorEmpleadoId,
+            CONVERT(DATE, @FechaHoraAutorizacion)
+        ) SS
+
+        WHERE SS.InicioJornada <=
+            @FechaHoraAutorizacion
+
+            AND SS.FinJornada >
+                @FechaHoraAutorizacion
+    )
+
 ORDER BY
     A.FechaHoraCheckIn ASC,
     A.AsistenciaId ASC;";
-
 
             var result =
                 await conn.QueryAsync<
@@ -195,7 +191,6 @@ ORDER BY
                         },
                         cancellationToken: ct));
 
-
             return result.ToList();
         }
 
@@ -210,21 +205,18 @@ ORDER BY
                 string numeroUsuario,
                 CancellationToken ct)
         {
-            ResponseModel<CheckInAutorizacionResponse> response =
+            var response =
                 new ResponseModel<CheckInAutorizacionResponse>();
-
 
             if (asistenciaId <= 0)
             {
                 response.isSuccess = false;
                 response.code = 400;
-                response.message =
-                    "AsistenciaId inválido.";
+                response.message = "AsistenciaId inválido.";
                 response.data = null;
 
                 return response;
             }
-
 
             if (string.IsNullOrWhiteSpace(numeroUsuario))
             {
@@ -237,26 +229,14 @@ ORDER BY
                 return response;
             }
 
-
-            using var conn =
-                new SqlConnection(_csCerberus);
-
+            using var conn = new SqlConnection(_csCerberus);
 
             await conn.OpenAsync(ct);
 
-
-            // ================================================================
-            // 1. ASISTENCIA
-            //
-            // Además de obtener la asistencia:
-            //
-            // - debe estar pendiente de autorización
-            // - debe pertenecer a un servicio supervisado por
-            //   el usuario autenticado
-            //
-            // ================================================================
-
             const string sqlAsistencia = @"
+DECLARE @FechaHoraAutorizacion DATETIME2(7) =
+    SYSDATETIME();
+
 SELECT TOP (1)
     A.AsistenciaId,
     A.ServicioEmpleadoId,
@@ -273,27 +253,34 @@ SELECT TOP (1)
     10 AS ToleranciaMinutos,
     A.Estatus,
     'Pendiente autorizar' AS EstatusDescripcion
+
 FROM dbo.Asistencia A
+
 INNER JOIN dbo.DatosGeneralesEmpleado E
     ON LTRIM(RTRIM(E.UsuarioAsignado)) =
        LTRIM(RTRIM(@NumeroUsuario))
-WHERE A.AsistenciaId = @AsistenciaId
-  AND A.Estatus = 3
-  AND A.FechaHoraCheckOut IS NULL
-  AND EXISTS
-  (
-      SELECT 1
-      FROM dbo.ServicioSupervisor SS
-      WHERE SS.ServicioId = A.ServicioId
-        AND SS.SupervisorEmpleadoId = E.ID
-        AND SS.FechaInicio <= A.FechaTurno
-        AND
-        (
-            SS.FechaFin IS NULL
-            OR SS.FechaFin >= A.FechaTurno
-        )
-  );";
 
+WHERE A.AsistenciaId = @AsistenciaId
+    AND A.Estatus = 3
+    AND A.FechaHoraCheckOut IS NULL
+
+    AND EXISTS
+    (
+        SELECT 1
+
+        FROM dbo.FN_Servicio_SupervisionJornadas
+        (
+            A.ServicioId,
+            E.ID,
+            CONVERT(DATE, @FechaHoraAutorizacion)
+        ) SS
+
+        WHERE SS.InicioJornada <=
+            @FechaHoraAutorizacion
+
+            AND SS.FinJornada >
+                @FechaHoraAutorizacion
+    );";
 
             CheckInAutorizacionResponse? detalle =
                 await conn.QueryFirstOrDefaultAsync<
@@ -302,14 +289,10 @@ WHERE A.AsistenciaId = @AsistenciaId
                         sqlAsistencia,
                         new
                         {
-                            AsistenciaId =
-                                asistenciaId,
-
-                            NumeroUsuario =
-                                numeroUsuario.Trim()
+                            AsistenciaId = asistenciaId,
+                            NumeroUsuario = numeroUsuario.Trim()
                         },
                         cancellationToken: ct));
-
 
             if (detalle == null)
             {
@@ -322,11 +305,6 @@ WHERE A.AsistenciaId = @AsistenciaId
                 return response;
             }
 
-
-            // ================================================================
-            // 2. FORMATO DE ENTRADA / ETO6
-            // ================================================================
-
             const string sqlFormatoEntrada = @"
 SELECT
     RecepcionTurnoCompleto,
@@ -335,9 +313,10 @@ SELECT
     UniformeCompleto,
     CondicionesAptas,
     HorarioDiaDescanso
-FROM dbo.Asistencia_FormatoEntrada
-WHERE AsistenciaId = @AsistenciaId;";
 
+FROM dbo.Asistencia_FormatoEntrada
+
+WHERE AsistenciaId = @AsistenciaId;";
 
             detalle.FormatoEntrada =
                 await conn.QueryFirstOrDefaultAsync<
@@ -346,17 +325,9 @@ WHERE AsistenciaId = @AsistenciaId;";
                         sqlFormatoEntrada,
                         new
                         {
-                            AsistenciaId =
-                                asistenciaId
+                            AsistenciaId = asistenciaId
                         },
                         cancellationToken: ct));
-
-
-            // ================================================================
-            // 3. RESGUARDOS
-            //
-            // Pueden no existir.
-            // ================================================================
 
             const string sqlResguardos = @"
 SELECT
@@ -366,10 +337,12 @@ SELECT
     IdEstado,
     Observaciones,
     RutaFoto
-FROM dbo.Asistencia_Resguardo
-WHERE AsistenciaId = @AsistenciaId
-ORDER BY AsistenciaResguardoId;";
 
+FROM dbo.Asistencia_Resguardo
+
+WHERE AsistenciaId = @AsistenciaId
+
+ORDER BY AsistenciaResguardoId;";
 
             var resguardos =
                 await conn.QueryAsync<
@@ -378,19 +351,11 @@ ORDER BY AsistenciaResguardoId;";
                         sqlResguardos,
                         new
                         {
-                            AsistenciaId =
-                                asistenciaId
+                            AsistenciaId = asistenciaId
                         },
                         cancellationToken: ct));
 
-
-            detalle.Resguardos =
-                resguardos.ToList();
-
-
-            // ================================================================
-            // 4. FORMULARIO / FIRMAS / FOTO
-            // ================================================================
+            detalle.Resguardos = resguardos.ToList();
 
             const string sqlFormulario = @"
 SELECT
@@ -398,9 +363,10 @@ SELECT
     RutaFirmaSaliente,
     Observaciones,
     RutaFotoZona
-FROM dbo.Asistencia_Formulario
-WHERE AsistenciaId = @AsistenciaId;";
 
+FROM dbo.Asistencia_Formulario
+
+WHERE AsistenciaId = @AsistenciaId;";
 
             detalle.Formulario =
                 await conn.QueryFirstOrDefaultAsync<
@@ -409,24 +375,16 @@ WHERE AsistenciaId = @AsistenciaId;";
                         sqlFormulario,
                         new
                         {
-                            AsistenciaId =
-                                asistenciaId
+                            AsistenciaId = asistenciaId
                         },
                         cancellationToken: ct));
-
-
-            // ================================================================
-            // 5. RESPONSE
-            // ================================================================
 
             response.isSuccess = true;
             response.code = 200;
             response.message =
                 "Información del Check-In obtenida correctamente.";
             response.desc = null;
-            response.data =
-                detalle;
-
+            response.data = detalle;
 
             return response;
         }
@@ -443,39 +401,26 @@ WHERE AsistenciaId = @AsistenciaId;";
                 string accessToken,
                 CancellationToken ct)
         {
-            ResponseModel<AutorizarTurnoResponse> response =
+            var response =
                 new ResponseModel<AutorizarTurnoResponse>();
-
 
             const int ESTATUS_EN_TURNO = 1;
             const int ESTATUS_FINALIZADA = 2;
             const int ESTATUS_PENDIENTE_AUTORIZAR = 3;
 
-
-            using var conn =
-                new SqlConnection(_csCerberus);
-
+            using var conn = new SqlConnection(_csCerberus);
 
             await conn.OpenAsync(ct);
 
+            SqlTransaction? transaction = null;
 
-            SqlTransaction? transaction =
-                null;
-
-
-            bool commitRealizado =
-                false;
-
+            bool commitRealizado = false;
 
             try
             {
-                transaction =
-                    conn.BeginTransaction();
+                transaction = conn.BeginTransaction();
 
-
-                // ============================================================
-                // 1. HORA OFICIAL
-                // ============================================================
+                #region HORA OFICIAL
 
                 DateTime fechaHoraActual =
                     await conn.ExecuteScalarAsync<DateTime>(
@@ -484,10 +429,9 @@ WHERE AsistenciaId = @AsistenciaId;";
                             transaction: transaction,
                             cancellationToken: ct));
 
+                #endregion
 
-                // ============================================================
-                // 2. OBTENER Y BLOQUEAR CHECK-IN PENDIENTE
-                // ============================================================
+                #region OBTENER Y BLOQUEAR CHECK-IN PENDIENTE
 
                 const string sqlPendiente = @"
 SELECT
@@ -498,10 +442,11 @@ SELECT
     FechaTurno,
     FechaHoraCheckOut,
     Estatus
-FROM dbo.Asistencia WITH (UPDLOCK, HOLDLOCK)
-WHERE AsistenciaId = @AsistenciaId
-  AND ServicioId = @ServicioId;";
 
+FROM dbo.Asistencia WITH (UPDLOCK, HOLDLOCK)
+
+WHERE AsistenciaId = @AsistenciaId
+    AND ServicioId = @ServicioId;";
 
                 AutorizacionTurnoData? asistencia =
                     await conn.QueryFirstOrDefaultAsync<
@@ -515,7 +460,6 @@ WHERE AsistenciaId = @AsistenciaId
                             },
                             transaction,
                             cancellationToken: ct));
-
 
                 if (asistencia == null)
                 {
@@ -531,13 +475,11 @@ WHERE AsistenciaId = @AsistenciaId
                     return response;
                 }
 
+                #endregion
 
-                // ============================================================
-                // 3. VALIDAR ESTATUS
-                // ============================================================
+                #region VALIDAR ESTATUS
 
-                if (asistencia.Estatus !=
-                    ESTATUS_PENDIENTE_AUTORIZAR)
+                if (asistencia.Estatus != ESTATUS_PENDIENTE_AUTORIZAR)
                 {
                     transaction.Rollback();
                     transaction = null;
@@ -550,7 +492,6 @@ WHERE AsistenciaId = @AsistenciaId
 
                     return response;
                 }
-
 
                 if (asistencia.FechaHoraCheckOut.HasValue)
                 {
@@ -565,7 +506,6 @@ WHERE AsistenciaId = @AsistenciaId
 
                     return response;
                 }
-
 
                 if (string.IsNullOrWhiteSpace(
                     asistencia.NumeroEmpleadoSaliente))
@@ -582,25 +522,41 @@ WHERE AsistenciaId = @AsistenciaId
                     return response;
                 }
 
+                #endregion
 
-                // ============================================================
-                // 4. VALIDAR QUE EL SUPERVISOR TENGA ESE SERVICIO
-                // ============================================================
+                #region VALIDAR ALCANCE EFECTIVO DEL SUPERVISOR
 
                 const string sqlSupervisor = @"
-SELECT COUNT(1)
-FROM dbo.ServicioSupervisor SS
-INNER JOIN dbo.DatosGeneralesEmpleado E
-    ON E.ID = SS.SupervisorEmpleadoId
-WHERE SS.ServicioId = @ServicioId
-  AND LTRIM(RTRIM(E.UsuarioAsignado)) = @NumeroSupervisor
-  AND SS.FechaInicio <= @FechaTurno
-  AND
-  (
-      SS.FechaFin IS NULL
-      OR SS.FechaFin >= @FechaTurno
-  );";
+DECLARE @ServicioBloqueado INT;
 
+SELECT
+    @ServicioBloqueado = ServicioId
+
+FROM dbo.Servicio WITH (UPDLOCK, HOLDLOCK)
+
+WHERE ServicioId = @ServicioId;
+
+DECLARE @FechaHoraAutorizacion DATETIME2(7) =
+    SYSDATETIME();
+
+SELECT COUNT(1)
+
+FROM dbo.Servicio S WITH (UPDLOCK, HOLDLOCK)
+
+INNER JOIN dbo.DatosGeneralesEmpleado E
+    ON LTRIM(RTRIM(E.UsuarioAsignado)) =
+       @NumeroSupervisor
+
+CROSS APPLY dbo.FN_Servicio_SupervisionJornadas
+(
+    S.ServicioId,
+    E.ID,
+    CONVERT(DATE, @FechaHoraAutorizacion)
+) SS
+
+WHERE S.ServicioId = @ServicioId
+    AND SS.InicioJornada <= @FechaHoraAutorizacion
+    AND SS.FinJornada > @FechaHoraAutorizacion;";
 
                 int asignacionesSupervisor =
                     await conn.ExecuteScalarAsync<int>(
@@ -608,18 +564,13 @@ WHERE SS.ServicioId = @ServicioId
                             sqlSupervisor,
                             new
                             {
-                                ServicioId =
-                                    request.ServicioId,
+                                request.ServicioId,
 
                                 NumeroSupervisor =
-                                    numeroSupervisor.Trim(),
-
-                                FechaTurno =
-                                    asistencia.FechaTurno.Date
+                                    numeroSupervisor.Trim()
                             },
                             transaction,
                             cancellationToken: ct));
-
 
                 if (asignacionesSupervisor == 0)
                 {
@@ -635,26 +586,25 @@ WHERE SS.ServicioId = @ServicioId
                     return response;
                 }
 
+                #endregion
 
-                // ============================================================
-                // 5. OBTENER ASISTENCIA ACTIVA DEL EMPLEADO SALIENTE
-                //
-                // TOP 2 PARA DETECTAR INCONSISTENCIA.
-                // ============================================================
+                #region OBTENER ASISTENCIA ACTIVA DEL SALIENTE
 
                 const string sqlSaliente = @"
 SELECT TOP (2)
     AsistenciaId,
     NumeroEmpleadoEntrante
+
 FROM dbo.Asistencia WITH (UPDLOCK, HOLDLOCK)
+
 WHERE ServicioId = @ServicioId
-  AND NumeroEmpleadoEntrante = @NumeroEmpleadoSaliente
-  AND Estatus = @EstatusEnTurno
-  AND FechaHoraCheckOut IS NULL
+    AND NumeroEmpleadoEntrante = @NumeroEmpleadoSaliente
+    AND Estatus = @EstatusEnTurno
+    AND FechaHoraCheckOut IS NULL
+
 ORDER BY
     FechaHoraCheckIn DESC,
     AsistenciaId DESC;";
-
 
                 var salientes =
                     (
@@ -664,12 +614,10 @@ ORDER BY
                                 sqlSaliente,
                                 new
                                 {
-                                    ServicioId =
-                                        request.ServicioId,
+                                    request.ServicioId,
 
                                     NumeroEmpleadoSaliente =
-                                        asistencia
-                                            .NumeroEmpleadoSaliente!
+                                        asistencia.NumeroEmpleadoSaliente!
                                             .Trim(),
 
                                     EstatusEnTurno =
@@ -678,7 +626,6 @@ ORDER BY
                                 transaction,
                                 cancellationToken: ct))
                     ).ToList();
-
 
                 if (salientes.Count == 0)
                 {
@@ -694,7 +641,6 @@ ORDER BY
                     return response;
                 }
 
-
                 if (salientes.Count > 1)
                 {
                     transaction.Rollback();
@@ -709,25 +655,22 @@ ORDER BY
                     return response;
                 }
 
-
                 AsistenciaSalienteAutorizacionDto saliente =
                     salientes[0];
 
+                #endregion
 
-                // ============================================================
-                // 6. AUTORIZAR CHECK-IN ENTRANTE
-                //
-                // 3 -> 1
-                // ============================================================
+                #region AUTORIZAR CHECK-IN ENTRANTE
 
                 const string sqlAutorizarEntrante = @"
 UPDATE dbo.Asistencia
-SET Estatus = @EstatusEnTurno
-WHERE AsistenciaId = @AsistenciaId
-  AND ServicioId = @ServicioId
-  AND Estatus = @EstatusPendienteAutorizar
-  AND FechaHoraCheckOut IS NULL;";
 
+SET Estatus = @EstatusEnTurno
+
+WHERE AsistenciaId = @AsistenciaId
+    AND ServicioId = @ServicioId
+    AND Estatus = @EstatusPendienteAutorizar
+    AND FechaHoraCheckOut IS NULL;";
 
                 int actualizadoEntrante =
                     await conn.ExecuteAsync(
@@ -747,7 +690,6 @@ WHERE AsistenciaId = @AsistenciaId
                             transaction,
                             cancellationToken: ct));
 
-
                 if (actualizadoEntrante != 1)
                 {
                     transaction.Rollback();
@@ -762,23 +704,21 @@ WHERE AsistenciaId = @AsistenciaId
                     return response;
                 }
 
+                #endregion
 
-                // ============================================================
-                // 7. CHECK-OUT AUTOMÁTICO DEL SALIENTE
-                //
-                // 1 -> 2
-                // ============================================================
+                #region CHECK-OUT DEL SALIENTE
 
                 const string sqlCheckOutSaliente = @"
 UPDATE dbo.Asistencia
+
 SET
     FechaHoraCheckOut = @FechaHoraCheckOut,
     Estatus = @EstatusFinalizada
-WHERE AsistenciaId = @AsistenciaSalienteId
-  AND ServicioId = @ServicioId
-  AND Estatus = @EstatusEnTurno
-  AND FechaHoraCheckOut IS NULL;";
 
+WHERE AsistenciaId = @AsistenciaSalienteId
+    AND ServicioId = @ServicioId
+    AND Estatus = @EstatusEnTurno
+    AND FechaHoraCheckOut IS NULL;";
 
                 int actualizadoSaliente =
                     await conn.ExecuteAsync(
@@ -803,7 +743,6 @@ WHERE AsistenciaId = @AsistenciaSalienteId
                             transaction,
                             cancellationToken: ct));
 
-
                 if (actualizadoSaliente != 1)
                 {
                     transaction.Rollback();
@@ -818,25 +757,18 @@ WHERE AsistenciaId = @AsistenciaSalienteId
                     return response;
                 }
 
+                #endregion
 
-                // ============================================================
-                // 8. COMMIT
-                //
-                // LOS DOS CAMBIOS SON UNA SOLA OPERACIÓN.
-                // ============================================================
+                #region COMMIT
 
                 transaction.Commit();
 
-                transaction =
-                    null;
+                transaction = null;
+                commitRealizado = true;
 
-                commitRealizado =
-                    true;
+                #endregion
 
-
-                // ============================================================
-                // 9. RESPONSE
-                // ============================================================
+                #region RESPONSE
 
                 AutorizarTurnoResponse resultado =
                     new AutorizarTurnoResponse
@@ -851,14 +783,10 @@ WHERE AsistenciaId = @AsistenciaSalienteId
                             saliente.AsistenciaId,
 
                         NumeroEmpleadoEntrante =
-                            asistencia
-                                .NumeroEmpleadoEntrante
-                                .Trim(),
+                            asistencia.NumeroEmpleadoEntrante.Trim(),
 
                         NumeroEmpleadoSaliente =
-                            asistencia
-                                .NumeroEmpleadoSaliente!
-                                .Trim(),
+                            asistencia.NumeroEmpleadoSaliente!.Trim(),
 
                         FechaHoraAutorizacion =
                             fechaHoraActual,
@@ -873,26 +801,20 @@ WHERE AsistenciaId = @AsistenciaSalienteId
                             ESTATUS_FINALIZADA
                     };
 
-
                 response.isSuccess = true;
                 response.code = 200;
                 response.message =
                     "Turno autorizado correctamente.";
                 response.desc =
                     "El empleado entrante quedó en turno y se generó el Check-Out del empleado saliente.";
-                response.data =
-                    resultado;
+                response.data = resultado;
 
+                #endregion
 
-                // ============================================================
-                // 10. NOTIFICACIÓN AL ENTRANTE
-                //
-                // SI FALLA NO REVERTIMOS EL CAMBIO DE ASISTENCIA.
-                // ============================================================
+                #region NOTIFICACIONES
 
                 List<string> erroresNotificacion =
                     new List<string>();
-
 
                 try
                 {
@@ -905,7 +827,6 @@ WHERE AsistenciaId = @AsistenciaSalienteId
                             resultado,
                             accessToken,
                             ct);
-
 
                     if (!notificacionEntrante.isSuccess)
                     {
@@ -921,11 +842,6 @@ WHERE AsistenciaId = @AsistenciaSalienteId
                         ex.Message);
                 }
 
-
-                // ============================================================
-                // 11. NOTIFICACIÓN AL SALIENTE
-                // ============================================================
-
                 try
                 {
                     var notificacionSaliente =
@@ -937,7 +853,6 @@ WHERE AsistenciaId = @AsistenciaSalienteId
                             resultado,
                             accessToken,
                             ct);
-
 
                     if (!notificacionSaliente.isSuccess)
                     {
@@ -953,11 +868,6 @@ WHERE AsistenciaId = @AsistenciaSalienteId
                         ex.Message);
                 }
 
-
-                // ============================================================
-                // 12. RESULTADO DE NOTIFICACIONES
-                // ============================================================
-
                 if (erroresNotificacion.Count == 0)
                 {
                     response.desc =
@@ -970,11 +880,10 @@ WHERE AsistenciaId = @AsistenciaSalienteId
                     response.desc =
                         "El turno fue autorizado correctamente, " +
                         "pero ocurrieron problemas al enviar notificaciones. " +
-                        string.Join(
-                            " | ",
-                            erroresNotificacion);
+                        string.Join(" | ", erroresNotificacion);
                 }
 
+                #endregion
 
                 return response;
             }
@@ -990,7 +899,6 @@ WHERE AsistenciaId = @AsistenciaSalienteId
                     {
                     }
                 }
-
 
                 throw;
             }

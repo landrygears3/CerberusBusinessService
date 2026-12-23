@@ -1266,7 +1266,6 @@ ORDER BY
                 await conn.OpenAsync(ct);
 
                 const string sql = @"
-
 ;WITH ServiciosBase AS
 (
     SELECT
@@ -1367,37 +1366,28 @@ OperacionDia AS
 
         CAST(1 AS BIT) AS TieneOperacionDia,
 
-        CAST
-        (
-            MAX
-            (
+        CAST(
+            MAX(
                 CASE
-
                     WHEN InicioDiferido = 1
                         THEN 1
 
                     WHEN ProvieneDiaAnterior = 1
-                     AND FechaFinVigencia = FechaOperativa
+
+                        AND FechaFinVigencia =
+                            FechaOperativa
+
                         THEN 1
 
                     ELSE 0
-
                 END
-
             ) AS BIT
-
         ) AS TieneTransicionNocturna
 
     FROM IntervalosEfectivos
 
     GROUP BY ServicioId
 ),
-
--- ============================================
--- ASIGNACIONES DE PERSONAL
--- EVALUACION PROVISIONAL POR SERVICIO
--- ============================================
-
 FechasAsignacion AS
 (
     SELECT
@@ -1433,36 +1423,16 @@ AsignacionesBase AS
 
     CROSS JOIN FechasAsignacion F
 
-    WHERE CAST(SE.FechaInicio AS DATE) <= F.FechaOperativa
+    WHERE CAST(SE.FechaInicio AS DATE) <=
+        F.FechaOperativa
 
-      AND
-      (
-          SE.FechaFin IS NULL
-          OR CAST(SE.FechaFin AS DATE) >= F.FechaOperativa
-      )
+        AND
+        (
+            SE.FechaFin IS NULL
 
-    UNION ALL
-
-    SELECT
-        SS.ServicioId,
-        2,
-        SS.SupervisorEmpleadoId,
-        F.FechaOperativa,
-        SS.HoraEntrada,
-        SS.HoraSalida,
-        SS.SalidaDiaSiguiente
-
-    FROM dbo.ServicioSupervisor SS
-
-    CROSS JOIN FechasAsignacion F
-
-    WHERE CAST(SS.FechaInicio AS DATE) <= F.FechaOperativa
-
-      AND
-      (
-          SS.FechaFin IS NULL
-          OR CAST(SS.FechaFin AS DATE) >= F.FechaOperativa
-      )
+            OR CAST(SE.FechaFin AS DATE) >=
+                F.FechaOperativa
+        )
 ),
 AsignacionIntervalos AS
 (
@@ -1474,12 +1444,14 @@ AsignacionIntervalos AS
         DATEADD
         (
             DAY,
+
             DATEDIFF
             (
                 DAY,
                 CONVERT(DATE, '19000101', 112),
                 A.FechaOperativa
             ),
+
             CAST(A.HoraEntrada AS DATETIME2(7))
 
         ) AS InicioIntervalo,
@@ -1487,6 +1459,7 @@ AsignacionIntervalos AS
         DATEADD
         (
             DAY,
+
             DATEDIFF
             (
                 DAY,
@@ -1494,7 +1467,8 @@ AsignacionIntervalos AS
                 A.FechaOperativa
             )
             + CASE
-                WHEN A.SalidaDiaSiguiente = 1 THEN 1
+                WHEN A.SalidaDiaSiguiente = 1
+                    THEN 1
                 ELSE 0
               END,
 
@@ -1503,12 +1477,31 @@ AsignacionIntervalos AS
         ) AS FinIntervalo
 
     FROM AsignacionesBase A
+
+    UNION ALL
+
+    SELECT
+        SS.ServicioId,
+
+        2 AS TipoAsignacion,
+
+        SS.SupervisorEmpleadoId
+            AS EmpleadoCoberturaId,
+
+        SS.InicioEfectivo
+            AS InicioIntervalo,
+
+        SS.FinEfectivo
+            AS FinIntervalo
+
+    FROM ServiciosBase S
+
+    CROSS APPLY dbo.FN_Servicio_SupervisoresEfectivos
+    (
+        S.ServicioId,
+        @FechaActual
+    ) SS
 ),
-
--- ============================================
--- SEGMENTACION DE COBERTURA Y ASIGNACIONES
--- ============================================
-
 Puntos AS
 (
     SELECT
@@ -1540,11 +1533,17 @@ Puntos AS
     FROM IntervalosRequeridos I
 
     INNER JOIN AsignacionIntervalos A
-        ON A.ServicioId = I.ServicioId
-        AND A.InicioIntervalo > I.InicioEfectivo
-        AND A.InicioIntervalo < I.FinEfectivo
 
-    WHERE A.FinIntervalo > A.InicioIntervalo
+        ON A.ServicioId = I.ServicioId
+
+        AND A.InicioIntervalo >
+            I.InicioEfectivo
+
+        AND A.InicioIntervalo <
+            I.FinEfectivo
+
+    WHERE A.FinIntervalo >
+        A.InicioIntervalo
 
     UNION
 
@@ -1557,11 +1556,17 @@ Puntos AS
     FROM IntervalosRequeridos I
 
     INNER JOIN AsignacionIntervalos A
-        ON A.ServicioId = I.ServicioId
-        AND A.FinIntervalo > I.InicioEfectivo
-        AND A.FinIntervalo < I.FinEfectivo
 
-    WHERE A.FinIntervalo > A.InicioIntervalo
+        ON A.ServicioId = I.ServicioId
+
+        AND A.FinIntervalo >
+            I.InicioEfectivo
+
+        AND A.FinIntervalo <
+            I.FinEfectivo
+
+    WHERE A.FinIntervalo >
+        A.InicioIntervalo
 ),
 Segmentos AS
 (
@@ -1586,21 +1591,18 @@ Evaluacion AS
 (
     SELECT
         SEG.ServicioId,
-
         SEG.CantidadGuardias,
 
         CASE
-
             WHEN MAX
             (
                 CASE
-                    WHEN A.TipoAsignacion = 2 THEN 1
+                    WHEN A.TipoAsignacion = 2
+                        THEN 1
                     ELSE 0
                 END
             ) = 1
-
-            THEN 0
-
+                THEN 0
             ELSE 1
 
         END AS FaltaSupervisor,
@@ -1612,7 +1614,6 @@ Evaluacion AS
             CASE
                 WHEN A.TipoAsignacion = 1
                     THEN A.EmpleadoCoberturaId
-
                 ELSE NULL
             END
 
@@ -1621,12 +1622,19 @@ Evaluacion AS
     FROM Segmentos SEG
 
     LEFT JOIN AsignacionIntervalos A
+
         ON A.ServicioId = SEG.ServicioId
-        AND A.InicioIntervalo <= SEG.InicioSegmento
-        AND A.FinIntervalo >= SEG.FinSegmento
+
+        AND A.InicioIntervalo <=
+            SEG.InicioSegmento
+
+        AND A.FinIntervalo >=
+            SEG.FinSegmento
 
     WHERE SEG.FinSegmento IS NOT NULL
-      AND SEG.FinSegmento > SEG.InicioSegmento
+
+        AND SEG.FinSegmento >
+            SEG.InicioSegmento
 
     GROUP BY
         SEG.IntervaloId,
@@ -1645,36 +1653,28 @@ Incidencias AS
             0
         ) AS FaltaSupervisor,
 
-        ISNULL
-        (
-            MAX
-            (
+        ISNULL(
+            MAX(
                 CASE
                     WHEN E.CantidadCobertura <
                         E.CantidadGuardias
                         THEN 1
-
                     ELSE 0
                 END
             ),
             0
-
         ) AS FaltaCobertura,
 
-        ISNULL
-        (
-            MAX
-            (
+        ISNULL(
+            MAX(
                 CASE
                     WHEN E.CantidadCobertura >
                         E.CantidadGuardias
                         THEN 1
-
                     ELSE 0
                 END
             ),
             0
-
         ) AS ExcesoCobertura
 
     FROM ServiciosBase S
@@ -1694,15 +1694,18 @@ EstatusOperativo AS
                 THEN 6
 
             WHEN ISNULL(CB.TieneConfiguracion, 0) = 0
-             AND OD.ServicioId IS NULL
+
+                AND OD.ServicioId IS NULL
+
                 THEN 7
 
             WHEN OD.ServicioId IS NULL
                 THEN 8
 
             WHEN I.FaltaSupervisor
-               + I.FaltaCobertura
-               + I.ExcesoCobertura > 1
+                + I.FaltaCobertura
+                + I.ExcesoCobertura > 1
+
                 THEN 5
 
             WHEN I.FaltaSupervisor = 1
@@ -1729,10 +1732,6 @@ EstatusOperativo AS
     INNER JOIN Incidencias I
         ON I.ServicioId = S.ServicioId
 )
-
--- ============================================
--- RESULTADO FINAL
--- ============================================
 
 SELECT
     S.ServicioId,
@@ -1818,22 +1817,21 @@ ORDER BY
                     System.Data.IsolationLevel.Serializable);
 
                 var result =
-                    (await conn.QueryAsync<ListadoServicioResponse>(
-                        new CommandDefinition(
-                            sql,
-                            parametros,
-                            transaction: tx,
-                            cancellationToken: ct)))
-                    .ToList();
+                    (
+                        await conn.QueryAsync<ListadoServicioResponse>(
+                            new CommandDefinition(
+                                sql,
+                                parametros,
+                                transaction: tx,
+                                cancellationToken: ct))
+                    ).ToList();
 
                 tx.Commit();
 
                 response.isSuccess = true;
                 response.code = 200;
-
                 response.message =
                     "Listado de servicios obtenido correctamente.";
-
                 response.desc = null;
                 response.data = result;
             }
@@ -1846,10 +1844,8 @@ ORDER BY
             {
                 response.isSuccess = false;
                 response.code = 500;
-
                 response.message =
                     "Error de base de datos al obtener los servicios.";
-
                 response.desc = null;
                 response.data = null;
             }
@@ -1857,10 +1853,8 @@ ORDER BY
             {
                 response.isSuccess = false;
                 response.code = 500;
-
                 response.message =
                     "Error al obtener el listado de servicios.";
-
                 response.desc = null;
                 response.data = null;
             }

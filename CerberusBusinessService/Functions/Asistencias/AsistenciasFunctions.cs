@@ -4311,5 +4311,331 @@ WHERE AsistenciaId = @AsistenciaId;";
 
         #endregion
 
+        #region CHECK-OUT POR ORIGEN
+
+        public async Task<ResponseModel<CheckOutRelevoResponse>>
+            ProcesarCheckOutPorOrigenAsync(
+                CheckOutRelevoRequest data,
+                string numeroUsuario,
+                string accessToken,
+                CancellationToken ct)
+        {
+            var response =
+                new ResponseModel<CheckOutRelevoResponse>();
+
+            #region VALIDACIONES GENERALES
+
+            if (string.IsNullOrWhiteSpace(numeroUsuario))
+            {
+                response.isSuccess = false;
+                response.code = 401;
+                response.message =
+                    "No fue posible identificar al empleado.";
+
+                return response;
+            }
+
+            if (data == null)
+            {
+                response.isSuccess = false;
+                response.code = 400;
+                response.message =
+                    "El request es obligatorio.";
+
+                return response;
+            }
+
+            if (data.ServicioEmpleadoAfectadoId.HasValue &&
+                data.ServicioEmpleadoAfectadoId.Value <= 0)
+            {
+                response.isSuccess = false;
+                response.code = 400;
+                response.message =
+                    "ServicioEmpleadoAfectadoId es inválido.";
+
+                return response;
+            }
+
+            numeroUsuario = numeroUsuario.Trim();
+
+            #endregion
+
+            #region IDENTIFICAR ORIGEN DE ASISTENCIA
+
+            using (var conn = new SqlConnection(_csCerberus))
+            {
+                await conn.OpenAsync(ct);
+
+                using var transaction =
+                    conn.BeginTransaction(
+                        System.Data.IsolationLevel.Serializable);
+
+                try
+                {
+                    AsistenciaActivaCheckOutDto? asistencia =
+                        await ObtenerAsistenciaActivaCheckOutAsync(
+                            conn,
+                            numeroUsuario,
+                            transaction,
+                            ct);
+
+                    if (asistencia == null)
+                    {
+                        transaction.Rollback();
+
+                        response.isSuccess = false;
+                        response.code = 404;
+                        response.message =
+                            "El empleado no tiene una asistencia activa.";
+
+                        return response;
+                    }
+
+                    #region ORIGEN SUPERVISOR
+
+                    if (asistencia.ServicioSupervisorId.HasValue)
+                    {
+                        response =
+                            await ProcesarCheckOutSupervisorAsync(
+                                conn,
+                                transaction,
+                                asistencia,
+                                data,
+                                numeroUsuario,
+                                ct);
+
+                        if (response.isSuccess)
+                        {
+                            transaction.Commit();
+                        }
+                        else
+                        {
+                            transaction.Rollback();
+                        }
+
+                        return response;
+                    }
+
+                    #endregion
+
+                    // Los flujos existentes administran
+                    // sus propias conexiones y transacciones.
+                    // Se libera el bloqueo antes de delegar.
+
+                    transaction.Rollback();
+                }
+                catch
+                {
+                    try
+                    {
+                        transaction.Rollback();
+                    }
+                    catch
+                    {
+                    }
+
+                    throw;
+                }
+            }
+
+            #endregion
+
+            #region ORIGEN GUARDIA U OFICINA
+
+            return await ProcesarCheckOutSinRelevoAsync(
+                data,
+                numeroUsuario,
+                accessToken,
+                ct);
+
+            #endregion
+        }
+
+
+        private async Task<ResponseModel<CheckOutRelevoResponse>>
+            ProcesarCheckOutSupervisorAsync(
+                SqlConnection conn,
+                SqlTransaction transaction,
+                AsistenciaActivaCheckOutDto asistencia,
+                CheckOutRelevoRequest data,
+                string numeroUsuario,
+                CancellationToken ct)
+        {
+            var response =
+                new ResponseModel<CheckOutRelevoResponse>();
+
+            #region VALIDAR ORIGEN
+
+            if (!asistencia.ServicioSupervisorId.HasValue ||
+                !asistencia.ServicioId.HasValue ||
+                asistencia.ServicioEmpleadoId.HasValue ||
+                asistencia.HorarioOficinaId.HasValue)
+            {
+                response.isSuccess = false;
+                response.code = 409;
+                response.message =
+                    "La asistencia activa no corresponde a una jornada de supervisión.";
+
+                return response;
+            }
+
+            if (data.ServicioEmpleadoAfectadoId.HasValue)
+            {
+                response.isSuccess = false;
+                response.code = 400;
+                response.message =
+                    "El Check-Out de supervisión no admite asignaciones de guardia afectadas.";
+
+                return response;
+            }
+
+            #endregion
+
+            #region FECHA HORA SERVIDOR
+
+            DateTime fechaHoraActual =
+                await conn.ExecuteScalarAsync<DateTime>(
+                    new CommandDefinition(
+                        "SELECT SYSDATETIME();",
+                        transaction: transaction,
+                        cancellationToken: ct));
+
+            if (fechaHoraActual <
+                asistencia.FechaHoraCheckIn)
+            {
+                response.isSuccess = false;
+                response.code = 409;
+                response.message =
+                    "La fecha de salida no puede ser anterior a la entrada registrada.";
+
+                return response;
+            }
+
+            #endregion
+
+            #region VALIDAR PROGRAMACION ORIGINAL
+
+            if (asistencia.FechaHoraSalidaProgramada <=
+                asistencia.FechaHoraEntradaProgramada)
+            {
+                response.isSuccess = false;
+                response.code = 409;
+                response.message =
+                    "La asistencia no cuenta con una jornada programada válida.";
+
+                return response;
+            }
+
+            #endregion
+
+            #region VALIDAR SALIDA ANTICIPADA
+
+            bool salidaAnticipada =
+                fechaHoraActual <
+                asistencia.FechaHoraSalidaProgramada;
+
+            string? motivoSalida =
+                data.MotivoNoPermanencia?.Trim();
+
+            if (salidaAnticipada &&
+                string.IsNullOrWhiteSpace(motivoSalida))
+            {
+                response.isSuccess = false;
+                response.code = 400;
+                response.message =
+                    "El motivo de la salida anticipada del supervisor es obligatorio.";
+
+                return response;
+            }
+
+            #endregion
+
+            #region FINALIZAR ASISTENCIA
+
+            await FinalizarAsistenciaCheckOutAsync(
+                conn,
+                transaction,
+                asistencia.AsistenciaId,
+                numeroUsuario,
+                fechaHoraActual,
+                ct);
+
+            #endregion
+
+            #region REGISTRAR INCIDENCIA
+
+            long? incidenciaSalidaId = null;
+
+            if (salidaAnticipada)
+            {
+                incidenciaSalidaId =
+                    await RegistrarIncidenciaAbandonoTurnoAsync(
+                        conn,
+                        transaction,
+                        asistencia,
+                        numeroUsuario,
+                        motivoSalida!,
+                        fechaHoraActual,
+                        ct);
+            }
+
+            #endregion
+
+            #region RESPUESTA
+
+            response.isSuccess = true;
+            response.code = 200;
+            response.message =
+                "Check-Out registrado correctamente.";
+
+            response.desc =
+                salidaAnticipada
+                    ? "Check-Out anticipado de supervisor. " +
+                      $"Incidencia registrada: {incidenciaSalidaId}."
+                    : "Check-Out de supervisor registrado correctamente.";
+
+            response.data =
+                new CheckOutRelevoResponse
+                {
+                    AsistenciaId =
+                        asistencia.AsistenciaId,
+
+                    ServicioId =
+                        asistencia.ServicioId,
+
+                    ServicioEmpleadoSalienteId =
+                        null,
+
+                    ServicioEmpleadoAfectadoId =
+                        null,
+
+                    SolicitudRelevoNoPlaneadoId =
+                        null,
+
+                    RelevoNoPlaneadoAsignacionId =
+                        null,
+
+                    PuedePermanecer =
+                        false,
+
+                    CheckOutRealizado =
+                        true,
+
+                    FechaHoraCheckOut =
+                        fechaHoraActual,
+
+                    SolicitudEstatusClave =
+                        null,
+
+                    AsignacionEstatusClave =
+                        null
+                };
+
+            return response;
+
+            #endregion
+        }
+
+        #endregion
     }
 }

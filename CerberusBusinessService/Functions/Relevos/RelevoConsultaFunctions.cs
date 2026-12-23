@@ -548,8 +548,7 @@ ORDER BY
                 CancellationToken ct)
         {
             var response =
-                new ResponseModel<
-                    List<RelevoPendienteSupervisorResponse>>();
+                new ResponseModel<List<RelevoPendienteSupervisorResponse>>();
 
             try
             {
@@ -564,14 +563,9 @@ ORDER BY
                     return response;
                 }
 
-                using var conn =
-                    _data.CrearConexion();
+                using var conn = _data.CrearConexion();
 
                 await conn.OpenAsync(ct);
-
-                // ====================================================
-                // SUPERVISOR AUTENTICADO
-                // ====================================================
 
                 EmpleadoRelevoDto? supervisor =
                     await _data.ObtenerEmpleadoPorNumeroUsuarioAsync(
@@ -587,17 +581,15 @@ ORDER BY
                         "El usuario no tiene relevos pendientes.";
                     response.desc = null;
                     response.data =
-                        new List<
-                            RelevoPendienteSupervisorResponse>();
+                        new List<RelevoPendienteSupervisorResponse>();
 
                     return response;
                 }
 
-                // ====================================================
-                // SOLICITUDES DEL ALCANCE DEL SUPERVISOR
-                // ====================================================
-
                 const string sql = @"
+DECLARE @FechaHoraAutorizacion DATETIME2(7) =
+    SYSDATETIME();
+
 SELECT
     SR.SolicitudRelevoNoPlaneadoId,
 
@@ -625,9 +617,15 @@ SELECT
             THEN NULL
         ELSE CONCAT_WS(
             ' ',
-            NULLIF(LTRIM(RTRIM(EA.Nombres)), ''),
-            NULLIF(LTRIM(RTRIM(EA.ApellidoPaterno)), ''),
-            NULLIF(LTRIM(RTRIM(EA.ApellidoMaterno)), '')
+            NULLIF(
+                LTRIM(RTRIM(EA.Nombres)), ''
+            ) COLLATE DATABASE_DEFAULT,
+            NULLIF(
+                LTRIM(RTRIM(EA.ApellidoPaterno)), ''
+            ) COLLATE DATABASE_DEFAULT,
+            NULLIF(
+                LTRIM(RTRIM(EA.ApellidoMaterno)), ''
+            ) COLLATE DATABASE_DEFAULT
         )
     END AS NombreEmpleadoAfectado,
 
@@ -636,9 +634,11 @@ SELECT
     ESR.Clave AS SolicitudEstatusClave,
 
     SR.FechaHoraInicioCobertura,
+
     SR.FechaHoraFinCobertura,
 
     SR.MotivoRelevo,
+
     SR.RutaFotoEvidencia,
 
     AP.EmpleadoIdAsignado,
@@ -654,13 +654,20 @@ SELECT
             THEN NULL
         ELSE CONCAT_WS(
             ' ',
-            NULLIF(LTRIM(RTRIM(EP.Nombres)), ''),
-            NULLIF(LTRIM(RTRIM(EP.ApellidoPaterno)), ''),
-            NULLIF(LTRIM(RTRIM(EP.ApellidoMaterno)), '')
+            NULLIF(
+                LTRIM(RTRIM(EP.Nombres)), ''
+            ) COLLATE DATABASE_DEFAULT,
+            NULLIF(
+                LTRIM(RTRIM(EP.ApellidoPaterno)), ''
+            ) COLLATE DATABASE_DEFAULT,
+            NULLIF(
+                LTRIM(RTRIM(EP.ApellidoMaterno)), ''
+            ) COLLATE DATABASE_DEFAULT
         )
     END AS NombreEmpleadoAsignado,
 
     AP.TipoCoberturaClave,
+
     AP.AsignacionEstatusClave,
 
     SR.FechaRegistro
@@ -669,35 +676,33 @@ FROM dbo.SolicitudRelevoNoPlaneado SR
 
 LEFT JOIN dbo.ServicioEmpleado SEA
     ON SEA.ServicioEmpleadoId =
-       SR.ServicioEmpleadoAfectadoId
+        SR.ServicioEmpleadoAfectadoId
 
 LEFT JOIN dbo.ServicioEmpleado SES
     ON SES.ServicioEmpleadoId =
-       SR.ServicioEmpleadoSalienteId
+        SR.ServicioEmpleadoSalienteId
 
 INNER JOIN dbo.Servicio S
     ON S.ServicioId =
-       COALESCE(
-           SEA.ServicioId,
-           SES.ServicioId
-       )
+        COALESCE(SEA.ServicioId, SES.ServicioId)
 
 LEFT JOIN dbo.DatosGeneralesEmpleado EA
-    ON EA.ID =
-       SEA.EmpleadoId
+    ON EA.ID = SEA.EmpleadoId
 
 INNER JOIN dbo.CAT_RelevoNoPlaneadoOrigen O
     ON O.RelevoNoPlaneadoOrigenId =
-       SR.RelevoNoPlaneadoOrigenId
+        SR.RelevoNoPlaneadoOrigenId
 
 INNER JOIN dbo.CAT_RelevoNoPlaneadoEstatus ESR
     ON ESR.RelevoNoPlaneadoEstatusId =
-       SR.RelevoNoPlaneadoEstatusId
+        SR.RelevoNoPlaneadoEstatusId
 
 OUTER APPLY
 (
     SELECT TOP (1)
+
         A.RelevoNoPlaneadoAsignacionId,
+
         A.EmpleadoIdAsignado,
 
         TC.Clave AS TipoCoberturaClave,
@@ -708,29 +713,29 @@ OUTER APPLY
 
     INNER JOIN dbo.CAT_RelevoTipoCobertura TC
         ON TC.RelevoTipoCoberturaId =
-           A.RelevoTipoCoberturaId
+            A.RelevoTipoCoberturaId
 
     INNER JOIN dbo.CAT_RelevoAsignacionEstatus EAS
         ON EAS.RelevoAsignacionEstatusId =
-           A.RelevoAsignacionEstatusId
+            A.RelevoAsignacionEstatusId
 
     WHERE A.SolicitudRelevoNoPlaneadoId =
-          SR.SolicitudRelevoNoPlaneadoId
+        SR.SolicitudRelevoNoPlaneadoId
 
-      AND EAS.Clave IN
-      (
-          'PENDIENTE_SUPERVISOR',
-          'PENDIENTE_FIRMA_EMPLEADO'
-      )
+        AND EAS.Clave IN
+        (
+            'PENDIENTE_SUPERVISOR',
+            'PENDIENTE_FIRMA_EMPLEADO'
+        )
 
     ORDER BY
         A.FechaAsignacion DESC,
         A.RelevoNoPlaneadoAsignacionId DESC
+
 ) AP
 
 LEFT JOIN dbo.DatosGeneralesEmpleado EP
-    ON EP.ID =
-       AP.EmpleadoIdAsignado
+    ON EP.ID = AP.EmpleadoIdAsignado
 
 WHERE ESR.Clave IN
 (
@@ -739,37 +744,24 @@ WHERE ESR.Clave IN
 )
 
 AND SR.FechaHoraFinCobertura >
-    SYSDATETIME()
+    @FechaHoraAutorizacion
 
 AND EXISTS
 (
     SELECT 1
-    FROM dbo.ServicioSupervisor SS
 
-    WHERE SS.ServicioId =
-          COALESCE(
-              SEA.ServicioId,
-              SES.ServicioId
-          )
+    FROM dbo.FN_Servicio_SupervisionJornadas
+    (
+        S.ServicioId,
+        @SupervisorEmpleadoId,
+        CONVERT(DATE, @FechaHoraAutorizacion)
+    ) SS
 
-      AND SS.SupervisorEmpleadoId =
-          @SupervisorEmpleadoId
+    WHERE SS.InicioJornada <=
+        @FechaHoraAutorizacion
 
-      AND SS.FechaInicio <=
-          CAST(
-              SR.FechaHoraInicioCobertura
-              AS DATE
-          )
-
-      AND
-      (
-          SS.FechaFin IS NULL
-          OR SS.FechaFin >=
-             CAST(
-                 SR.FechaHoraInicioCobertura
-                 AS DATE
-             )
-      )
+        AND SS.FinJornada >
+            @FechaHoraAutorizacion
 )
 
 ORDER BY
@@ -793,8 +785,7 @@ ORDER BY
                 response.message =
                     "Relevos pendientes del supervisor obtenidos correctamente.";
                 response.desc = null;
-                response.data =
-                    result.ToList();
+                response.data = result.ToList();
 
                 return response;
             }
@@ -804,8 +795,7 @@ ORDER BY
                 response.code = 500;
                 response.message =
                     "Error SQL al obtener los relevos pendientes del supervisor.";
-                response.desc =
-                    ex.Message;
+                response.desc = ex.Message;
                 response.data = null;
 
                 return response;
@@ -816,8 +806,7 @@ ORDER BY
                 response.code = 500;
                 response.message =
                     "Error al obtener los relevos pendientes del supervisor.";
-                response.desc =
-                    ex.Message;
+                response.desc = ex.Message;
                 response.data = null;
 
                 return response;

@@ -356,41 +356,230 @@ namespace CerberusBusinessService.Functions.Asistencias
                 DateTime fechaHoraActual,
                 CancellationToken ct)
         {
-            ResponseModel<CheckInResponse> response =
+            var response =
                 new ResponseModel<CheckInResponse>();
 
-            SqlTransaction? transaction = null;
+            #region VALIDAR ORIGEN DEL TURNO
 
-            var controlHora =
-                CalcularHoraCheckIn(
-                    turno.EntradaProgramada,
-                    fechaHoraActual);
+            if (!turno.ServicioId.HasValue ||
+                !turno.ServicioSupervisorId.HasValue ||
+                turno.ServicioEmpleadoId.HasValue ||
+                turno.HorarioOficinaId.HasValue)
+            {
+                response.isSuccess = false;
+                response.code = 409;
+                response.message =
+                    "El turno no corresponde a una asignación de supervisión.";
+
+                return response;
+            }
+
+            #endregion
+
+            using var transaction =
+                conn.BeginTransaction(
+                    System.Data.IsolationLevel.Serializable);
 
             try
             {
-                transaction =
-                    conn.BeginTransaction();
+                #region BLOQUEAR SERVICIO
 
-                #region VALIDAR DUPLICADO
+                const string sqlBloquearServicio = @"
+SELECT COUNT(1)
+FROM dbo.Servicio WITH (UPDLOCK, HOLDLOCK)
+WHERE ServicioId = @ServicioId
+  AND Estatus = 1;";
+
+                int servicioValido =
+                    await conn.ExecuteScalarAsync<int>(
+                        new CommandDefinition(
+                            sqlBloquearServicio,
+                            new
+                            {
+                                turno.ServicioId
+                            },
+                            transaction,
+                            cancellationToken: ct));
+
+                if (servicioValido != 1)
+                {
+                    transaction.Rollback();
+
+                    response.isSuccess = false;
+                    response.code = 409;
+                    response.message =
+                        "El servicio ya no se encuentra activo.";
+
+                    return response;
+                }
+
+                #endregion
+
+                #region FECHA EFECTIVA DEL SERVIDOR
+
+                fechaHoraActual =
+                    await conn.ExecuteScalarAsync<DateTime>(
+                        new CommandDefinition(
+                            "SELECT SYSDATETIME();",
+                            transaction: transaction,
+                            cancellationToken: ct));
+
+                #endregion
+
+                #region REVALIDAR ASIGNACION EFECTIVA
+
+                const string sqlAsignacion = @"
+SELECT COUNT(1)
+FROM dbo.ServicioSupervisor SS
+    WITH (UPDLOCK, HOLDLOCK)
+
+INNER JOIN dbo.DatosGeneralesEmpleado E
+    ON E.ID = SS.SupervisorEmpleadoId
+
+CROSS APPLY dbo.FN_Servicio_SupervisionJornadas
+(
+    SS.ServicioId,
+    SS.SupervisorEmpleadoId,
+    CONVERT(DATE, @FechaHoraActual)
+) J
+
+WHERE SS.ServicioSupervisorId =
+      @ServicioSupervisorId
+
+  AND SS.ServicioId =
+      @ServicioId
+
+  AND LTRIM(RTRIM(E.UsuarioAsignado)) =
+      @NumeroUsuario
+
+  AND J.ServicioSupervisorId =
+      SS.ServicioSupervisorId
+
+  AND J.FechaOperativa =
+      @FechaTurno
+
+  AND J.InicioJornada =
+      @EntradaProgramada
+
+  AND J.FinJornada =
+      @SalidaProgramada
+
+  AND
+  (
+      (
+          J.InicioJornada <= @FechaHoraActual
+          AND J.FinJornada > @FechaHoraActual
+      )
+      OR
+      (
+          J.FechaOperativa =
+              CONVERT(DATE, @FechaHoraActual)
+
+          AND J.InicioJornada > @FechaHoraActual
+      )
+  );";
+
+                int asignacionValida =
+                    await conn.ExecuteScalarAsync<int>(
+                        new CommandDefinition(
+                            sqlAsignacion,
+                            new
+                            {
+                                turno.ServicioSupervisorId,
+                                turno.ServicioId,
+
+                                NumeroUsuario =
+                                    numeroUsuario,
+
+                                FechaTurno =
+                                    turno.FechaTurno.Date,
+
+                                turno.EntradaProgramada,
+
+                                turno.SalidaProgramada,
+
+                                FechaHoraActual =
+                                    fechaHoraActual
+                            },
+                            transaction,
+                            cancellationToken: ct));
+
+                if (asignacionValida != 1)
+                {
+                    transaction.Rollback();
+
+                    response.isSuccess = false;
+                    response.code = 409;
+                    response.message =
+                        "La asignación de supervisión ya no corresponde a la jornada seleccionada.";
+
+                    response.desc =
+                        "La programación pudo haber sido modificada. Vuelva a intentar el Check-In.";
+
+                    return response;
+                }
+
+                #endregion
+
+                #region CALCULAR HORA CHECK-IN
+
+                var controlHora =
+                    CalcularHoraCheckIn(
+                        turno.EntradaProgramada,
+                        fechaHoraActual);
+
+                #endregion
+
+                #region VALIDAR DUPLICADOS
 
                 const string sqlDuplicado = @"
 SELECT COUNT(1)
-FROM dbo.Asistencia
+FROM dbo.Asistencia A
     WITH (UPDLOCK, HOLDLOCK)
-WHERE NumeroEmpleadoEntrante =
+
+WHERE A.NumeroEmpleadoEntrante =
       @NumeroEmpleadoEntrante
 
-  AND FechaTurno =
-      @FechaTurno
-
-  AND Estatus <>
+  AND A.Estatus <>
       @EstatusCancelada
 
-  AND @ServicioSupervisorId IS NOT NULL
+  AND
+  (
+      -- Misma asignacion y jornada.
+      (
+          A.ServicioSupervisorId =
+              @ServicioSupervisorId
 
-  AND ServicioSupervisorId =
-      @ServicioSupervisorId;";
-                int duplicado =
+          AND A.FechaTurno =
+              @FechaTurno
+      )
+
+      OR
+
+      -- Jornadas de supervision empalmadas,
+      -- independientemente del servicio asignado.
+      (
+          A.ServicioSupervisorId IS NOT NULL
+
+          AND A.FechaHoraEntradaProgramada <
+              @SalidaProgramada
+
+          AND A.FechaHoraSalidaProgramada >
+              @EntradaProgramada
+      )
+
+      OR
+
+      -- Cualquier asistencia en turno sin cerrar.
+      (
+          A.Estatus =
+              @EstatusEnTurno
+
+          AND A.FechaHoraCheckOut IS NULL
+      )
+  );";
+
+                int duplicados =
                     await conn.ExecuteScalarAsync<int>(
                         new CommandDefinition(
                             sqlDuplicado,
@@ -405,29 +594,33 @@ WHERE NumeroEmpleadoEntrante =
                                 EstatusCancelada =
                                     ESTATUS_CANCELADA,
 
-                                turno.ServicioSupervisorId
+                                EstatusEnTurno =
+                                    ESTATUS_EN_TURNO,
+
+                                turno.ServicioSupervisorId,
+
+                                turno.EntradaProgramada,
+
+                                turno.SalidaProgramada
                             },
                             transaction,
                             cancellationToken: ct));
 
-                if (duplicado > 0)
+                if (duplicados > 0)
                 {
                     transaction.Rollback();
-                    transaction = null;
 
                     response.isSuccess = false;
                     response.code = 409;
                     response.message =
-                        "Ya existe una asistencia para este turno.";
-                    response.desc = null;
-                    response.data = null;
+                        "El empleado ya tiene una asistencia registrada para esta jornada o una asistencia en turno sin cerrar.";
 
                     return response;
                 }
 
                 #endregion
 
-                #region INSERT ASISTENCIA
+                #region INSERTAR ASISTENCIA
 
                 const string sqlInsert = @"
 INSERT INTO dbo.Asistencia
@@ -464,13 +657,11 @@ VALUES
     NULL,
     @EsRetardo,
     @MinutosRetardo,
-
     geography::Point(
         @Latitud,
         @Longitud,
         4326
     ),
-
     @Estatus,
     @FechaRegistro,
     @UsuarioRegistro
@@ -543,9 +734,7 @@ VALUES
                             turno.ServicioId,
                             numeroUsuario,
                             fechaHoraActual,
-                            controlHora
-                                .MinutosRetardo
-                                .Value,
+                            controlHora.MinutosRetardo.Value,
                             ct);
                 }
 
@@ -554,9 +743,10 @@ VALUES
                 #region COMMIT
 
                 transaction.Commit();
-                transaction = null;
 
                 #endregion
+
+                #region RESPUESTA
 
                 response.isSuccess = true;
                 response.code = 200;
@@ -577,6 +767,7 @@ VALUES
 
                         ServicioSupervisorId =
                             turno.ServicioSupervisorId,
+
                         ServicioId =
                             turno.ServicioId,
 
@@ -615,12 +806,14 @@ VALUES
                     };
 
                 return response;
+
+                #endregion
             }
             catch
             {
                 try
                 {
-                    transaction?.Rollback();
+                    transaction.Rollback();
                 }
                 catch
                 {
@@ -893,156 +1086,103 @@ ORDER BY
                 DateTime fechaHoraActual,
                 CancellationToken ct)
         {
-            DateTime hoy =
-                fechaHoraActual.Date;
-
-            DateTime ayer =
-                hoy.AddDays(-1);
-
             const string sql = @"
-SELECT
-    ServicioSupervisorId,
-    ServicioId,
-    SupervisorEmpleadoId,
-    FechaInicio,
-    FechaFin,
-    HoraEntrada,
-    HoraSalida,
-    SalidaDiaSiguiente
-FROM dbo.ServicioSupervisor
-WHERE SupervisorEmpleadoId =
-      @EmpleadoId
-  AND FechaInicio <= @Hoy
-  AND
-  (
-      FechaFin IS NULL
-      OR FechaFin >= @Ayer
-  )
+SELECT TOP (1)
+
+    @TipoOrigen AS TipoOrigen,
+
+    J.ServicioId,
+
+    J.ServicioSupervisorId,
+
+    J.FechaOperativa AS FechaTurno,
+
+    J.InicioJornada AS EntradaProgramada,
+
+    J.FinJornada AS SalidaProgramada,
+
+    CONVERT(
+        BIT,
+        CASE
+            WHEN J.InicioJornada <= @FechaHoraActual
+
+                AND J.FinJornada > @FechaHoraActual
+
+                THEN 1
+
+            ELSE 0
+        END
+    ) AS EsActivo
+
+FROM dbo.FN_Servicio_SupervisionJornadas
+(
+    NULL,
+    @EmpleadoId,
+    @FechaConsulta
+) J
+
+WHERE
+    J.FinJornada > J.InicioJornada
+
+    AND
+    (
+        (
+            J.InicioJornada <= @FechaHoraActual
+
+            AND J.FinJornada > @FechaHoraActual
+        )
+
+        OR
+
+        (
+            J.FechaOperativa = @FechaConsulta
+
+            AND J.InicioJornada > @FechaHoraActual
+        )
+    )
+
 ORDER BY
-    FechaInicio DESC,
-    ServicioSupervisorId DESC;";
 
-            IEnumerable<SupervisorCheckInAsignacionDto> result =
-                await conn.QueryAsync<
-                    SupervisorCheckInAsignacionDto>(
-                    new CommandDefinition(
-                        sql,
-                        new
-                        {
-                            EmpleadoId =
-                                empleadoId,
+    CASE
+        WHEN J.InicioJornada <= @FechaHoraActual
 
-                            Hoy =
-                                hoy,
+            AND J.FinJornada > @FechaHoraActual
 
-                            Ayer =
-                                ayer
-                        },
-                        cancellationToken: ct));
+            THEN 0
 
-            List<SupervisorCheckInAsignacionDto> asignaciones =
-                result.ToList();
+        ELSE 1
+    END,
 
-            var candidatos =
-                new List<TurnoCheckInDto>();
+    ABS(
+        DATEDIFF_BIG(
+            SECOND,
+            J.InicioJornada,
+            @FechaHoraActual
+        )
+    ),
 
-            foreach (
-                SupervisorCheckInAsignacionDto asignacion
-                in asignaciones)
-            {
-                DateTime[] fechas =
-                {
-                    ayer,
-                    hoy
-                };
+    J.ServicioId,
 
-                foreach (DateTime fecha
-                    in fechas)
-                {
-                    if (fecha.Date <
-                        asignacion.FechaInicio.Date)
+    J.ServicioSupervisorId;";
+
+            return await conn.QueryFirstOrDefaultAsync<TurnoCheckInDto>(
+                new CommandDefinition(
+                    sql,
+                    new
                     {
-                        continue;
-                    }
+                        EmpleadoId =
+                            empleadoId,
 
-                    if (asignacion.FechaFin.HasValue &&
-                        fecha.Date >
-                        asignacion.FechaFin.Value.Date)
-                    {
-                        continue;
-                    }
+                        FechaConsulta =
+                            fechaHoraActual.Date,
 
-                    DateTime entrada =
-                        fecha.Date.Add(
-                            asignacion.HoraEntrada);
+                        FechaHoraActual =
+                            fechaHoraActual,
 
-                    DateTime salida =
-                        fecha.Date.Add(
-                            asignacion.HoraSalida);
-
-                    if (asignacion.SalidaDiaSiguiente)
-                    {
-                        salida =
-                            salida.AddDays(1);
-                    }
-
-                    if (salida <= entrada)
-                    {
-                        continue;
-                    }
-
-                    bool activo =
-                        fechaHoraActual >= entrada &&
-                        fechaHoraActual <= salida;
-
-                    bool proximoHoy =
-                        fecha.Date == hoy &&
-                        entrada > fechaHoraActual;
-
-                    if (!activo &&
-                        !proximoHoy)
-                    {
-                        continue;
-                    }
-
-                    candidatos.Add(
-                        new TurnoCheckInDto
-                        {
-                            TipoOrigen =
-                                ORIGEN_SUPERVISOR,
-
-                            ServicioId =
-                                asignacion.ServicioId,
-
-                            ServicioSupervisorId =
-                                asignacion
-                                    .ServicioSupervisorId,
-
-                            FechaTurno =
-                                fecha.Date,
-
-                            EntradaProgramada =
-                                entrada,
-
-                            SalidaProgramada =
-                                salida,
-
-                            EsActivo =
-                                activo
-                        });
-                }
-            }
-
-            return candidatos
-                .OrderByDescending(x =>
-                    x.EsActivo)
-                .ThenBy(x =>
-                    Math.Abs(
-                        (
-                            fechaHoraActual -
-                            x.EntradaProgramada
-                        ).TotalSeconds))
-                .FirstOrDefault();
+                        TipoOrigen =
+                            ORIGEN_SUPERVISOR
+                    },
+                    cancellationToken: ct));
         }
 
         #endregion
@@ -1433,15 +1573,17 @@ WHERE UsuarioAsignado = @NumeroUsuario
 
         #region CHECK-IN OFICINA
 
-        private async Task<ResponseModel<CheckInResponse>> ProcesarCheckInOficinaAsync(
-            SqlConnection conn,
-            CheckInRequest data,
-            TurnoCheckInDto turno,
-            string numeroUsuario,
-            DateTime fechaHoraActual,
-            CancellationToken ct)
+        private async Task<ResponseModel<CheckInResponse>>
+            ProcesarCheckInOficinaAsync(
+                SqlConnection conn,
+                CheckInRequest data,
+                TurnoCheckInDto turno,
+                string numeroUsuario,
+                DateTime fechaHoraActual,
+                CancellationToken ct)
         {
-            var response = new ResponseModel<CheckInResponse>();
+            var response =
+                new ResponseModel<CheckInResponse>();
 
             if (!turno.HorarioOficinaId.HasValue ||
                 turno.ServicioId.HasValue ||
@@ -1450,137 +1592,220 @@ WHERE UsuarioAsignado = @NumeroUsuario
             {
                 response.isSuccess = false;
                 response.code = 409;
-                response.message = "El turno no corresponde a personal de oficina.";
+                response.message =
+                    "El turno no corresponde a personal de oficina.";
+
                 return response;
             }
 
-            // Se reutiliza el cálculo y tolerancia actuales, pero oficina
-            // guarda la hora REAL de entrada, incluso si llega anticipadamente.
-            var controlHora = CalcularHoraCheckIn(
-                turno.EntradaProgramada,
-                fechaHoraActual);
+            var controlHora =
+                CalcularHoraCheckIn(
+                    turno.EntradaProgramada,
+                    fechaHoraActual);
 
-            using var transaction = conn.BeginTransaction(
-                System.Data.IsolationLevel.Serializable);
+            using var transaction =
+                conn.BeginTransaction(
+                    System.Data.IsolationLevel.Serializable);
 
             try
             {
-                // Revalidación transaccional: el horario debe seguir vigente.
+                #region VALIDAR HORARIO VIGENTE
+
                 const string sqlHorario = @"
 SELECT COUNT(1)
-FROM dbo.HorariosOficina WITH (UPDLOCK, HOLDLOCK)
-WHERE HorarioOficinaId = @HorarioOficinaId
-  AND UsuarioAsignado = @NumeroUsuario
-  AND DiaSemana = @DiaSemana
-  AND Estatus = 1
-  AND FechaInicioVigencia <= @FechaTurno
-  AND (FechaFinVigencia IS NULL OR FechaFinVigencia >= @FechaTurno);";
 
-                int horarioValido = await conn.ExecuteScalarAsync<int>(
-                    new CommandDefinition(
-                        sqlHorario,
-                        new
-                        {
-                            turno.HorarioOficinaId,
-                            NumeroUsuario = numeroUsuario,
-                            DiaSemana = ObtenerDiaSemana(turno.FechaTurno),
-                            FechaTurno = turno.FechaTurno.Date
-                        },
-                        transaction,
-                        cancellationToken: ct));
+FROM dbo.HorariosOficina
+    WITH (UPDLOCK, HOLDLOCK)
+
+WHERE HorarioOficinaId = @HorarioOficinaId
+
+    AND UsuarioAsignado = @NumeroUsuario
+
+    AND DiaSemana = @DiaSemana
+
+    AND Estatus = 1
+
+    AND FechaInicioVigencia <= @FechaTurno
+
+    AND
+    (
+        FechaFinVigencia IS NULL
+
+        OR FechaFinVigencia >= @FechaTurno
+    );";
+
+                int horarioValido =
+                    await conn.ExecuteScalarAsync<int>(
+                        new CommandDefinition(
+                            sqlHorario,
+                            new
+                            {
+                                turno.HorarioOficinaId,
+
+                                NumeroUsuario =
+                                    numeroUsuario,
+
+                                DiaSemana =
+                                    ObtenerDiaSemana(turno.FechaTurno),
+
+                                FechaTurno =
+                                    turno.FechaTurno.Date
+                            },
+                            transaction,
+                            cancellationToken: ct));
 
                 if (horarioValido != 1)
                 {
                     transaction.Rollback();
+
                     response.isSuccess = false;
                     response.code = 409;
-                    response.message = "El horario de oficina ya no está vigente.";
+                    response.message =
+                        "El horario de oficina ya no está vigente.";
+
                     return response;
                 }
 
-                // Incompatibilidad por fecha con servicio de guardia/supervisor.
-                // ID se utiliza SOLO para consultar las asignaciones operativas;
-                // la relación de oficina sigue siendo por UsuarioAsignado.
+                #endregion
+
+                #region VALIDAR EXCLUSIVIDAD OPERATIVA
+
                 const string sqlConflicto = @"
 SELECT COUNT(1)
-FROM dbo.DatosGeneralesEmpleado E
-WHERE LTRIM(RTRIM(E.UsuarioAsignado)) = @NumeroUsuario
-  AND
-  (
-      EXISTS
-      (
-          SELECT 1
-          FROM dbo.ServicioEmpleado SE WITH (UPDLOCK, HOLDLOCK)
-          WHERE SE.EmpleadoId = E.ID
-            AND SE.FechaInicio <= @FechaTurno
-            AND (SE.FechaFin IS NULL OR SE.FechaFin >= @FechaTurno)
-      )
-      OR EXISTS
-      (
-          SELECT 1
-          FROM dbo.ServicioSupervisor SS WITH (UPDLOCK, HOLDLOCK)
-          WHERE SS.SupervisorEmpleadoId = E.ID
-            AND SS.FechaInicio <= @FechaTurno
-            AND (SS.FechaFin IS NULL OR SS.FechaFin >= @FechaTurno)
-      )
-  );";
 
-                int conflicto = await conn.ExecuteScalarAsync<int>(
-                    new CommandDefinition(
-                        sqlConflicto,
-                        new
-                        {
-                            NumeroUsuario = numeroUsuario,
-                            FechaTurno = turno.FechaTurno.Date
-                        },
-                        transaction,
-                        cancellationToken: ct));
+FROM dbo.DatosGeneralesEmpleado E
+
+WHERE LTRIM(RTRIM(E.UsuarioAsignado)) =
+    @NumeroUsuario
+
+    AND
+    (
+        EXISTS
+        (
+            SELECT 1
+
+            FROM dbo.ServicioEmpleado SE
+                WITH (UPDLOCK, HOLDLOCK)
+
+            WHERE SE.EmpleadoId = E.ID
+
+                AND SE.FechaInicio <= @FechaTurno
+
+                AND
+                (
+                    SE.FechaFin IS NULL
+
+                    OR SE.FechaFin >= @FechaTurno
+                )
+        )
+
+        OR EXISTS
+        (
+            SELECT 1
+
+            FROM dbo.FN_Servicio_SupervisionJornadas
+            (
+                NULL,
+                E.ID,
+                @FechaTurno
+            ) SS
+        )
+    );";
+
+                int conflicto =
+                    await conn.ExecuteScalarAsync<int>(
+                        new CommandDefinition(
+                            sqlConflicto,
+                            new
+                            {
+                                NumeroUsuario =
+                                    numeroUsuario,
+
+                                FechaTurno =
+                                    turno.FechaTurno.Date
+                            },
+                            transaction,
+                            cancellationToken: ct));
 
                 if (conflicto != 0)
                 {
                     transaction.Rollback();
+
                     response.isSuccess = false;
                     response.code = 409;
                     response.message =
                         "El empleado tiene una asignación vigente como guardia o supervisor.";
+
                     return response;
                 }
 
-                // Bloquea duplicados por día (aunque cambie el horario) y
-                // una segunda entrada mientras exista una asistencia abierta.
+                #endregion
+
+                #region VALIDAR DUPLICADOS
+
                 const string sqlDuplicado = @"
 SELECT COUNT(1)
-FROM dbo.Asistencia WITH (UPDLOCK, HOLDLOCK)
-WHERE NumeroEmpleadoEntrante = @NumeroUsuario
-  AND Estatus <> @EstatusCancelada
-  AND
-  (
-      (HorarioOficinaId IS NOT NULL AND FechaTurno = @FechaTurno)
-      OR (Estatus = @EstatusEnTurno AND FechaHoraCheckOut IS NULL)
-  );";
 
-                int duplicados = await conn.ExecuteScalarAsync<int>(
-                    new CommandDefinition(
-                        sqlDuplicado,
-                        new
-                        {
-                            NumeroUsuario = numeroUsuario,
-                            FechaTurno = turno.FechaTurno.Date,
-                            EstatusCancelada = ESTATUS_CANCELADA,
-                            EstatusEnTurno = ESTATUS_EN_TURNO
-                        },
-                        transaction,
-                        cancellationToken: ct));
+FROM dbo.Asistencia
+    WITH (UPDLOCK, HOLDLOCK)
+
+WHERE NumeroEmpleadoEntrante = @NumeroUsuario
+
+    AND Estatus <> @EstatusCancelada
+
+    AND
+    (
+        (
+            HorarioOficinaId IS NOT NULL
+
+            AND FechaTurno = @FechaTurno
+        )
+
+        OR
+
+        (
+            Estatus = @EstatusEnTurno
+
+            AND FechaHoraCheckOut IS NULL
+        )
+    );";
+
+                int duplicados =
+                    await conn.ExecuteScalarAsync<int>(
+                        new CommandDefinition(
+                            sqlDuplicado,
+                            new
+                            {
+                                NumeroUsuario =
+                                    numeroUsuario,
+
+                                FechaTurno =
+                                    turno.FechaTurno.Date,
+
+                                EstatusCancelada =
+                                    ESTATUS_CANCELADA,
+
+                                EstatusEnTurno =
+                                    ESTATUS_EN_TURNO
+                            },
+                            transaction,
+                            cancellationToken: ct));
 
                 if (duplicados != 0)
                 {
                     transaction.Rollback();
+
                     response.isSuccess = false;
                     response.code = 409;
                     response.message =
                         "Ya existe una asistencia de oficina para el día o una asistencia activa.";
+
                     return response;
                 }
+
+                #endregion
+
+                #region REGISTRAR ASISTENCIA
 
                 const string sqlInsert = @"
 INSERT INTO dbo.Asistencia
@@ -1625,78 +1850,157 @@ VALUES
     @NumeroUsuario
 );";
 
-                long asistenciaId = await conn.ExecuteScalarAsync<long>(
-                    new CommandDefinition(
-                        sqlInsert,
-                        new
-                        {
-                            turno.HorarioOficinaId,
-                            NumeroUsuario = numeroUsuario,
-                            FechaTurno = turno.FechaTurno.Date,
-                            EntradaProgramada = turno.EntradaProgramada,
-                            SalidaProgramada = turno.SalidaProgramada,
-                            FechaHoraActual = fechaHoraActual,
-                            controlHora.EsRetardo,
-                            controlHora.MinutosRetardo,
-                            Latitud = data.Latitud!.Value,
-                            Longitud = data.Longitud!.Value,
-                            EstatusEnTurno = ESTATUS_EN_TURNO
-                        },
-                        transaction,
-                        cancellationToken: ct));
+                long asistenciaId =
+                    await conn.ExecuteScalarAsync<long>(
+                        new CommandDefinition(
+                            sqlInsert,
+                            new
+                            {
+                                turno.HorarioOficinaId,
+
+                                NumeroUsuario =
+                                    numeroUsuario,
+
+                                FechaTurno =
+                                    turno.FechaTurno.Date,
+
+                                EntradaProgramada =
+                                    turno.EntradaProgramada,
+
+                                SalidaProgramada =
+                                    turno.SalidaProgramada,
+
+                                FechaHoraActual =
+                                    fechaHoraActual,
+
+                                controlHora.EsRetardo,
+
+                                controlHora.MinutosRetardo,
+
+                                Latitud =
+                                    data.Latitud!.Value,
+
+                                Longitud =
+                                    data.Longitud!.Value,
+
+                                EstatusEnTurno =
+                                    ESTATUS_EN_TURNO
+                            },
+                            transaction,
+                            cancellationToken: ct));
+
+                #endregion
+
+                #region REGISTRAR RETARDO
 
                 long? incidenciaRetardoId = null;
 
                 if (controlHora.EsRetardo &&
                     controlHora.MinutosRetardo.HasValue)
                 {
-                    incidenciaRetardoId = await RegistrarIncidenciaRetardoAsync(
-                        conn,
-                        transaction,
-                        asistenciaId,
-                        null, // Oficina no tiene ServicioId.
-                        numeroUsuario,
-                        fechaHoraActual,
-                        controlHora.MinutosRetardo.Value,
-                        ct);
+                    incidenciaRetardoId =
+                        await RegistrarIncidenciaRetardoAsync(
+                            conn,
+                            transaction,
+                            asistenciaId,
+                            null,
+                            numeroUsuario,
+                            fechaHoraActual,
+                            controlHora.MinutosRetardo.Value,
+                            ct);
                 }
+
+                #endregion
+
+                #region COMMIT
 
                 transaction.Commit();
 
+                #endregion
+
+                #region RESPONSE
+
                 response.isSuccess = true;
                 response.code = 200;
-                response.message = "Check-In registrado correctamente.";
-                response.desc = "Check-In de oficina registrado correctamente.";
-                response.data = new CheckInResponse
-                {
-                    AsistenciaId = asistenciaId,
-                    ServicioEmpleadoId = null,
-                    ServicioSupervisorId = null,
-                    HorarioOficinaId = turno.HorarioOficinaId,
-                    ServicioId = null,
-                    NumeroEmpleadoEntrante = numeroUsuario,
-                    NumeroEmpleadoSaliente = null,
-                    FechaTurno = turno.FechaTurno.Date,
-                    FechaHoraEntradaProgramada = turno.EntradaProgramada,
-                    FechaHoraSalidaProgramada = turno.SalidaProgramada,
-                    FechaHoraCheckIn = fechaHoraActual,
-                    EsRetardo = controlHora.EsRetardo,
-                    MinutosRetardo = controlHora.MinutosRetardo,
-                    IncidenciaRetardoId = incidenciaRetardoId,
-                    Estatus = ESTATUS_EN_TURNO,
-                    EstatusDescripcion = "En turno"
-                };
+
+                response.message =
+                    "Check-In registrado correctamente.";
+
+                response.desc =
+                    "Check-In de oficina registrado correctamente.";
+
+                response.data =
+                    new CheckInResponse
+                    {
+                        AsistenciaId =
+                            asistenciaId,
+
+                        ServicioEmpleadoId =
+                            null,
+
+                        ServicioSupervisorId =
+                            null,
+
+                        HorarioOficinaId =
+                            turno.HorarioOficinaId,
+
+                        ServicioId =
+                            null,
+
+                        NumeroEmpleadoEntrante =
+                            numeroUsuario,
+
+                        NumeroEmpleadoSaliente =
+                            null,
+
+                        FechaTurno =
+                            turno.FechaTurno.Date,
+
+                        FechaHoraEntradaProgramada =
+                            turno.EntradaProgramada,
+
+                        FechaHoraSalidaProgramada =
+                            turno.SalidaProgramada,
+
+                        FechaHoraCheckIn =
+                            fechaHoraActual,
+
+                        EsRetardo =
+                            controlHora.EsRetardo,
+
+                        MinutosRetardo =
+                            controlHora.MinutosRetardo,
+
+                        IncidenciaRetardoId =
+                            incidenciaRetardoId,
+
+                        Estatus =
+                            ESTATUS_EN_TURNO,
+
+                        EstatusDescripcion =
+                            "En turno"
+                    };
 
                 return response;
+
+                #endregion
             }
             catch
             {
-                try { transaction.Rollback(); }
-                catch { /* Si ya se confirmó o perdió la transacción. */ }
+                try
+                {
+                    transaction.Rollback();
+                }
+                catch
+                {
+                }
+
                 throw;
             }
         }
 
         #endregion
+
+
     }
 }
