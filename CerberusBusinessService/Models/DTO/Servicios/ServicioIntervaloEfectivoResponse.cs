@@ -6,6 +6,8 @@
 
         public int ServicioId { get; set; }
 
+        public int? ServicioPuestoId { get; set; }
+
         public long RegistroId { get; set; }
 
         public string? Nombre { get; set; }

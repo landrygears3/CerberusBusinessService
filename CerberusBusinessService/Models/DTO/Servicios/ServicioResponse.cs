@@ -20,8 +20,6 @@
 
         public string TipoServicioNombre { get; set; } = string.Empty;
 
-        // Cantidad máxima de guardias de la configuración semanal
-        // vigente en la fecha consultada.
         public int CantidadEmpleadosRequeridos { get; set; }
 
         public int IdActividadServ { get; set; }
@@ -36,14 +34,16 @@
 
         public bool EsEventual { get; set; }
 
-        // Fecha utilizada para resolver los intervalos efectivos.
         public DateTime FechaConsultaEfectiva { get; set; }
 
-        // Cantidad máxima simultánea de guardias requeridos
-        // durante la fecha consultada.
         public int CantidadGuardiasRequeridosDia { get; set; }
 
-        // Configuración semanal.
+        public List<ServicioPuestoResponse> Puestos
+        {
+            get;
+            set;
+        } = new();
+
         public List<ServicioHorarioResponse> Horarios
         {
             get;
@@ -56,7 +56,6 @@
             set;
         } = new();
 
-        // Intervalos efectivos de la fecha consultada.
         public List<ServicioIntervaloEfectivoResponse> HorariosEfectivos
         {
             get;
@@ -64,6 +63,12 @@
         } = new();
 
         public List<ServicioIntervaloEfectivoResponse> TurnosEfectivos
+        {
+            get;
+            set;
+        } = new();
+
+        public List<ServicioCoberturaIntervaloResponse> CoberturaConsolidada
         {
             get;
             set;
