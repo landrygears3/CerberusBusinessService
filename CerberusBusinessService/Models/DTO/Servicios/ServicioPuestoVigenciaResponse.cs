@@ -35,5 +35,13 @@
         public DateTime? FechaModificacion { get; set; }
 
         public string? UsuarioModificacion { get; set; }
+
+        public bool RequisitosConfigurados { get; set; }
+
+        public ServicioPuestoRequisitosResponse? Requisitos
+        {
+            get;
+            set;
+        }
     }
 }

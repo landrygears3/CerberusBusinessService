@@ -1915,8 +1915,50 @@ ORDER BY
 
                 const string sql = @"
 
+SET NOCOUNT ON;
+
 -- ============================================
--- DATOS GENERALES DEL SERVICIO
+-- VIGENCIAS INCLUIDAS EN LA CONSULTA
+-- ============================================
+
+DECLARE @VigenciasConsulta TABLE
+(
+    ServicioPuestoVigenciaId BIGINT NOT NULL PRIMARY KEY
+);
+
+INSERT INTO @VigenciasConsulta
+(
+    ServicioPuestoVigenciaId
+)
+SELECT
+    V.ServicioPuestoVigenciaId
+
+FROM dbo.Servicios_Puestos_Vigencias V
+
+INNER JOIN dbo.Servicios_Puestos P
+    ON P.ServicioPuestoId = V.ServicioPuestoId
+
+WHERE P.ServicioId = @ServicioId
+  AND
+  (
+      @IncluirHistorial = 1
+
+      OR
+
+      (
+          V.EsCancelada = 0
+          AND V.FechaInicioVigencia <= @FechaActual
+          AND
+          (
+              V.FechaFinVigencia IS NULL
+              OR V.FechaFinVigencia >= @FechaActual
+          )
+      )
+  );
+
+
+-- ============================================
+-- 1. DATOS GENERALES DEL SERVICIO
 -- ============================================
 
 SELECT
@@ -1959,7 +2001,7 @@ WHERE S.ServicioId = @ServicioId;
 
 
 -- ============================================
--- PUESTOS CON CONFIGURACION VIGENTE
+-- 2. PUESTOS CON CONFIGURACION VIGENTE
 -- ============================================
 
 SELECT
@@ -1974,7 +2016,6 @@ SELECT
             WHEN V.ServicioPuestoVigenciaId IS NULL THEN 0
             ELSE 1
         END AS BIT
-
     ) AS TieneVigencia,
 
     ISNULL(V.NombrePuesto, '') AS NombrePuesto,
@@ -1994,7 +2035,9 @@ SELECT
     P.FechaAlta,
     P.UsuarioAlta,
     P.FechaModificacion,
-    P.UsuarioModificacion
+    P.UsuarioModificacion,
+
+    V.RequisitosConfigurados
 
 FROM dbo.Servicios_Puestos P
 
@@ -2011,7 +2054,8 @@ OUTER APPLY
         PV.Estatus,
         PV.EsMigracion,
         PV.FechaInicioVigencia,
-        PV.FechaFinVigencia
+        PV.FechaFinVigencia,
+        PV.RequisitosConfigurados
 
     FROM dbo.Servicios_Puestos_Vigencias PV
 
@@ -2045,7 +2089,7 @@ ORDER BY
 
 
 -- ============================================
--- HISTORIAL DE VIGENCIAS DE PUESTOS
+-- 3. HISTORIAL DE VIGENCIAS DE PUESTOS
 -- ============================================
 
 SELECT
@@ -2065,30 +2109,14 @@ SELECT
     V.FechaAlta,
     V.UsuarioAlta,
     V.FechaModificacion,
-    V.UsuarioModificacion
+    V.UsuarioModificacion,
+    V.RequisitosConfigurados
 
 FROM dbo.Servicios_Puestos_Vigencias V
 
-INNER JOIN dbo.Servicios_Puestos P
-    ON P.ServicioPuestoId = V.ServicioPuestoId
-
-WHERE P.ServicioId = @ServicioId
-  AND
-  (
-      @IncluirHistorial = 1
-
-      OR
-
-      (
-          V.EsCancelada = 0
-          AND V.FechaInicioVigencia <= @FechaActual
-          AND
-          (
-              V.FechaFinVigencia IS NULL
-              OR V.FechaFinVigencia >= @FechaActual
-          )
-      )
-  )
+INNER JOIN @VigenciasConsulta VC
+    ON VC.ServicioPuestoVigenciaId =
+       V.ServicioPuestoVigenciaId
 
 ORDER BY
     V.ServicioPuestoId,
@@ -2097,7 +2125,7 @@ ORDER BY
 
 
 -- ============================================
--- HORARIOS OPERATIVOS CONFIGURADOS
+-- 4. HORARIOS OPERATIVOS CONFIGURADOS
 -- ============================================
 
 SELECT
@@ -2142,7 +2170,7 @@ ORDER BY
 
 
 -- ============================================
--- TURNOS CONFIGURADOS
+-- 5. TURNOS CONFIGURADOS
 -- ============================================
 
 SELECT
@@ -2194,7 +2222,7 @@ ORDER BY
 
 
 -- ============================================
--- INTERVALOS EFECTIVOS POR PUESTO
+-- 6. INTERVALOS EFECTIVOS POR PUESTO
 -- ============================================
 
 SELECT
@@ -2231,7 +2259,7 @@ ORDER BY
 
 
 -- ============================================
--- COBERTURA CONSOLIDADA DEL SERVICIO
+-- 7. COBERTURA CONSOLIDADA DEL SERVICIO
 -- ============================================
 
 SELECT
@@ -2248,7 +2276,96 @@ FROM dbo.FN_Servicio_CoberturaDia
     @FechaActual
 ) C
 
-ORDER BY C.InicioEfectivo;";
+ORDER BY C.InicioEfectivo;
+
+
+-- ============================================
+-- 8. REQUISITOS DE EQUIPO
+-- ============================================
+
+SELECT
+    E.ServicioPuestoRequisitoEquipoId,
+    E.ServicioPuestoVigenciaId,
+    E.IdObjeto,
+    E.DescripcionEquipo,
+    E.Cantidad,
+    E.RequiereNumeroSerie,
+    E.NumeroSerie
+
+FROM dbo.Servicios_Puestos_RequisitosEquipo E
+
+INNER JOIN @VigenciasConsulta VC
+    ON VC.ServicioPuestoVigenciaId =
+       E.ServicioPuestoVigenciaId
+
+ORDER BY
+    E.ServicioPuestoVigenciaId,
+    E.IdObjeto,
+    E.ServicioPuestoRequisitoEquipoId;
+
+
+-- ============================================
+-- 9. REQUISITOS DE PERFIL
+-- ============================================
+
+SELECT
+    P.ServicioPuestoVigenciaId,
+    P.EscolaridadId,
+    P.DescripcionPerfil
+
+FROM dbo.Servicios_Puestos_RequisitosPerfil P
+
+INNER JOIN @VigenciasConsulta VC
+    ON VC.ServicioPuestoVigenciaId =
+       P.ServicioPuestoVigenciaId
+
+ORDER BY
+    P.ServicioPuestoVigenciaId;
+
+
+-- ============================================
+-- 10. REQUISITOS DOCUMENTALES
+-- ============================================
+
+SELECT
+    D.ServicioPuestoVigenciaId,
+    D.IdDocumento,
+    D.RequiereVigencia,
+    D.RequiereExpedicion,
+    D.DescripcionRequisito
+
+FROM dbo.Servicios_Puestos_RequisitosDocumentos D
+
+INNER JOIN @VigenciasConsulta VC
+    ON VC.ServicioPuestoVigenciaId =
+       D.ServicioPuestoVigenciaId
+
+ORDER BY
+    D.ServicioPuestoVigenciaId,
+    D.IdDocumento;
+
+
+-- ============================================
+-- 11. CONSIGNAS DEL PUESTO
+-- ============================================
+
+SELECT
+    C.ServicioPuestoConsignaId,
+    C.ServicioPuestoVigenciaId,
+    C.Orden,
+    C.Descripcion,
+    C.EsObligatoria,
+    C.RequiereEnterado
+
+FROM dbo.Servicios_Puestos_Consignas C
+
+INNER JOIN @VigenciasConsulta VC
+    ON VC.ServicioPuestoVigenciaId =
+       C.ServicioPuestoVigenciaId
+
+ORDER BY
+    C.ServicioPuestoVigenciaId,
+    C.Orden;";
 
                 using var tx = conn.BeginTransaction(
                     System.Data.IsolationLevel.Serializable);
@@ -2330,8 +2447,90 @@ ORDER BY C.InicioEfectivo;";
                     #endregion
 
 
+                    #region REQUISITOS DE PUESTOS
+
+                    var equipos =
+                        (await result
+                            .ReadAsync<ServicioPuestoEquipoResponse>())
+                        .ToList();
+
+                    var perfiles =
+                        (await result
+                            .ReadAsync<ServicioPuestoPerfilResponse>())
+                        .ToList();
+
+                    var documentos =
+                        (await result
+                            .ReadAsync<ServicioPuestoDocumentoResponse>())
+                        .ToList();
+
+                    var consignas =
+                        (await result
+                            .ReadAsync<ServicioPuestoConsignaResponse>())
+                        .ToList();
+
+                    #endregion
+
+
                     if (servicio != null)
                     {
+                        #region AGRUPAR REQUISITOS POR VIGENCIA
+
+                        var equiposPorVigencia = equipos
+                            .ToLookup(x =>
+                                x.ServicioPuestoVigenciaId);
+
+                        var perfilesPorVigencia = perfiles
+                            .ToDictionary(x =>
+                                x.ServicioPuestoVigenciaId);
+
+                        var documentosPorVigencia = documentos
+                            .ToLookup(x =>
+                                x.ServicioPuestoVigenciaId);
+
+                        var consignasPorVigencia = consignas
+                            .ToLookup(x =>
+                                x.ServicioPuestoVigenciaId);
+
+                        foreach (var vigencia in vigencias)
+                        {
+                            if (!vigencia.RequisitosConfigurados)
+                            {
+                                vigencia.Requisitos = null;
+
+                                continue;
+                            }
+
+                            long vigenciaId =
+                                vigencia.ServicioPuestoVigenciaId;
+
+                            perfilesPorVigencia.TryGetValue(
+                                vigenciaId,
+                                out var perfil);
+
+                            vigencia.Requisitos =
+                                new ServicioPuestoRequisitosResponse
+                                {
+                                    Equipo =
+                                        equiposPorVigencia[vigenciaId]
+                                            .ToList(),
+
+                                    Perfil = perfil,
+
+                                    Documentos =
+                                        documentosPorVigencia[vigenciaId]
+                                            .ToList(),
+
+                                    Consignas =
+                                        consignasPorVigencia[vigenciaId]
+                                            .OrderBy(x => x.Orden)
+                                            .ToList()
+                                };
+                        }
+
+                        #endregion
+
+
                         #region AGRUPAR CONFIGURACION POR PUESTO
 
                         var vigenciasPorPuesto = vigencias
@@ -2345,17 +2544,21 @@ ORDER BY C.InicioEfectivo;";
                             .Where(x => x.ServicioPuestoId.HasValue)
                             .ToLookup(x => x.ServicioPuestoId!.Value);
 
-                        var horariosEfectivosPorPuesto = intervalosEfectivos
-                            .Where(x =>
-                                x.Tipo == "HORARIO" &&
-                                x.ServicioPuestoId.HasValue)
-                            .ToLookup(x => x.ServicioPuestoId!.Value);
+                        var horariosEfectivosPorPuesto =
+                            intervalosEfectivos
+                                .Where(x =>
+                                    x.Tipo == "HORARIO" &&
+                                    x.ServicioPuestoId.HasValue)
+                                .ToLookup(x =>
+                                    x.ServicioPuestoId!.Value);
 
-                        var turnosEfectivosPorPuesto = intervalosEfectivos
-                            .Where(x =>
-                                x.Tipo == "TURNO" &&
-                                x.ServicioPuestoId.HasValue)
-                            .ToLookup(x => x.ServicioPuestoId!.Value);
+                        var turnosEfectivosPorPuesto =
+                            intervalosEfectivos
+                                .Where(x =>
+                                    x.Tipo == "TURNO" &&
+                                    x.ServicioPuestoId.HasValue)
+                                .ToLookup(x =>
+                                    x.ServicioPuestoId!.Value);
 
                         foreach (var puesto in puestos)
                         {
@@ -2383,6 +2586,26 @@ ORDER BY C.InicioEfectivo;";
                                 turnosEfectivosPorPuesto[
                                     puesto.ServicioPuestoId
                                 ].ToList();
+
+
+                            #region REQUISITOS DE LA VIGENCIA CONSULTADA
+
+                            var vigenciaConsultada =
+                                puesto.ServicioPuestoVigenciaId.HasValue
+
+                                ? puesto.Vigencias.FirstOrDefault(x =>
+                                    x.ServicioPuestoVigenciaId ==
+                                    puesto.ServicioPuestoVigenciaId.Value)
+
+                                : null;
+
+                            puesto.RequisitosConfigurados =
+                                vigenciaConsultada?.RequisitosConfigurados;
+
+                            puesto.Requisitos =
+                                vigenciaConsultada?.Requisitos;
+
+                            #endregion
                         }
 
                         servicio.Puestos = puestos;
